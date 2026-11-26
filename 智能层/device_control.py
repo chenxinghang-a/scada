@@ -39,6 +39,7 @@ from core.safe_numeric import to_finite_float, try_finite_float, try_int
 from core.engineering_units import to_raw
 from core.action_result import is_failure
 from core.register_codec import encode_register_words, write_registers_compat as _shared_write_registers_compat
+from 智能层.control_audit import ControlAuditTrail
 from 采集层.interfaces import IDeviceManager
 
 try:
@@ -361,20 +362,14 @@ class DeviceControlSafety:
         self._device_health: dict[str, dict[str, Any]] = {}  # device_id -> health info
         self._safe_state_handlers: dict[str, Callable[..., Any]] = {}  # device_id -> safe_state_func
 
-        # ===== 操作审计 =====
-        self._audit_log = deque(maxlen=AUDIT_LOG_CAPACITY)
-        self._audit_file = paths.resolve('data/audit_log.jsonl')
-        # round 322：审计完整性 —— 串行写 + 哈希链。
-        # 哈希链的作用：每条记录带上前一条的哈希，**删/改中间任何一条都会断链**，
-        # 事后能证明"日志没被篡改过"。成本只是多一次 sha256。
-        self._audit_lock = threading.Lock()
-        # round 353：**从落盘日志恢复链尾哈希**。
-        #
-        # 原来这里恒为 `''`，而 `_audit()` 以追加模式写同一个文件 ——
-        # 进程每次重启后首条记录的 `prev` 都是空串 → **哈希链在每个重启点断开**。
-        # 「日志没被篡改过」这个结论因此只在单次运行内成立，
-        # 而审计日志的价值恰恰是跨重启、跨班次自证。
-        self._audit_last_hash = self._load_last_audit_hash()
+        # ===== 操作审计（委托 ControlAuditTrail 维护跨重启哈希链） =====
+        self._audit_trail = ControlAuditTrail(
+            paths.resolve('data/audit_log.jsonl'),
+            capacity=AUDIT_LOG_CAPACITY,
+        )
+        self._audit_log = self._audit_trail.entries
+        self._audit_lock = self._audit_trail.lock
+        self._audit_last_hash = self._audit_trail.last_hash
 
         # ===== 通信监控 =====
         self._comm_failures: dict[str, int] = {}  # device_id -> consecutive failures
@@ -4157,411 +4152,326 @@ class DeviceControlSafety:
                     'audit_failed': True,
                 }
 
-            # 写入
-            success = False
-            client = self.device_manager.get_client(device_id) if self.device_manager else None
-            if not client:
-                self._audit('write_failed', operator,
-                            f'写入失败: 设备 {device_id} 客户端不存在')
-                return {'success': False, 'message': f'设备 {device_id} 不存在或未连接'}
-
-            if kind == 'coil':
-                if not hasattr(client, 'write_single_coil'):
-                    self._audit('write_failed', operator,
-                                f'写入失败: 客户端不支持线圈写入 ({device_id}/{address})')
-                    return {'success': False, 'message': '该设备的客户端不支持线圈写入'}
-            elif not hasattr(client, 'write_single_register'):
-                self._audit('write_failed', operator,
-                            f'写入失败: 客户端不支持寄存器写入 ({device_id}/{address})')
-                return {'success': False, 'message': '该设备的客户端不支持寄存器写入'}
-
-            # round 370（BUG-002/052）：**工程值写入**。
-            #
-            # 联锁动作、边缘 PID 输出、`/adjust` 传的都是工艺值（50.0°C），
-            # 而寄存器里存的是 (value-offset)/scale 的原始整数；float32/int32/
-            # uint32 还要占两个寄存器。原来这条路径既不换算也不编码：
-            # 非整数直接拒绝（PID 永远写不进去），整数则按未缩放值写错量。
-            #
-            # 安全校验用**工程值**（write_limits 的上下限就是工艺单位），
-            # 换算放在校验/审计之后 —— 这样审计日志里记的也是人能看懂的值。
-            write_words: list[int] | None = None
-            expected_raw: int | None = None
-            reg_cfg = (self._resolve_register_config(device_id, address)
-                       if kind != 'coil' else None)
-            _reg_dtype = str(
-                (reg_cfg or {}).get('data_type')
-                or (reg_cfg or {}).get('type')
-                or 'uint16'
-            ).lower()
-            if kind != 'coil' and engineering:
-                if reg_cfg is None:
-                    self._audit('write_failed', operator,
-                                f'写入失败: 无法解析 {device_id}/{address} 的寄存器配置')
-                    return {'success': False,
-                            'message': f'设备 {device_id} 的地址 {address} 不在寄存器表中'}
-                # round 372：与 `_encode_engineering_write` 共用同一个换算入口。
-                _scale = try_finite_float(reg_cfg.get('scale', 1.0)) or 1.0
-                _raw = to_raw(value, reg_cfg.get('scale'), reg_cfg.get('offset'))
-                _dtype = _reg_dtype
-                _order = self._device_byte_order(device_id)
-                if _dtype in ('float32', 'float', 'real'):
-                    write_words = encode_float32_registers(float(_raw), _order)
-                elif _dtype in ('int32', 'uint32'):
-                    write_words = encode_int32_registers(
-                        int(round(_raw)), _order, signed=(_dtype == 'int32'))
-                else:
-                    expected_raw = int(round(_raw))
-                    if expected_raw != _raw and abs(expected_raw - _raw) > 1e-9:
-                        logger.info("工程值 %s 按 scale=%s 换算为 %s（非整数，四舍五入）",
-                                    value, _scale, expected_raw)
-
-            # round 339：**寄存器写入不接受非整数**，不做静默截断。
-            #
-            # 原实现直接 `int(value)`：`1.9 → 1`，PLC 收到 1，而审计日志记的是
-            # 1.9（`_audit` 里 `f'{device_id}/{address}={value}'`）——
-            # **日志与现场不一致**，而且系统报「写入成功」。
-            # 实测链路：入口 `safe_float` 放行 1.9 → 量程校验通过（1.9 在 INT16 内）
-            # → 到这里被截成 1。
-            #
-            # 本路径**不具备 float32 写能力**（那要按 2 个寄存器编位 + 回读解码），
-            # 所以宁可拒绝也不猜 —— 猜错的代价是写了一个错误的设定值。
-            # 线圈分支保持 `bool(value)`：非零即真本来就是线圈语义。
-            if kind != 'coil' and not engineering:
-                _fv = try_finite_float(value)
-                if _fv is None:
-                    self._audit('write_failed', operator,
-                                f'写入失败: 值不是有限数值 ({device_id}/{address}={value!r})')
-                    return {'success': False,
-                            'message': f'写入值不是有限数值: {value!r}'}
-                if not _fv.is_integer():
-                    self._audit('write_failed', operator,
-                                f'写入失败: 寄存器只接受整数，拒绝 {value!r} '
-                                f'({device_id}/{address})')
-                    return {
-                        'success': False,
-                        'message': (
-                            f'寄存器写入只接受整数值：{value!r} 会被截断成 '
-                            f'{int(_fv)} —— 已拒绝。若该点位是 float32，'
-                            f'需要按双寄存器编码写入，当前接口不支持。'),
-                    }
+            client, write_words, expected_raw, _reg_dtype, err_res = (
+                self._prepare_verified_write(
+                    device_id, address, value, operator,
+                    kind=kind, engineering=engineering,
+                )
+            )
+            if err_res is not None:
+                return err_res
 
             # round 396：**真正下发前的最后一次无锁检查**。
-            #
-            # 上面的 `validate_write` 复核（round 303）仍要读持久化/带锁状态，
-            # 从复核通过到这一行之间还有一次 client 查询与审计写入。急停此刻
-            # 生效时，`_estop_signal` 已在不拿锁的情况下被置位 —— 这里直接
-            # 拒绝，不进入 `client.write_*`。这是"校验通过但还没下发"的
-            # 毫秒级窗口的最终闸门。
             estop_reject = self._estop_signal_rejection(
                 operator, device_id, address, value, stage='pre-dispatch')
             if estop_reject is not None:
                 return estop_reject
 
-            for attempt in range(max_retries + 1):
-                try:
-                    if kind == 'coil':
-                        success = client.write_single_coil(int(address), bool(value))
-                    elif write_words is not None:
-                        success = self._write_registers_compat(
-                            client, int(address), write_words)
-                    else:
-                        success = client.write_single_register(
-                            int(address),
-                            expected_raw if expected_raw is not None else int(value))
-                    break
-                except Exception as e:
-                    if attempt < max_retries:
-                        logger.warning(f"写入重试 {attempt + 1}/{max_retries}: {e}")
-                        time.sleep(0.1)
-                    else:
-                        # round 341：**异常必须在这里收住，不能 raise 出去**。
-                        #
-                        # 原来最后一次重试仍失败就 `raise`，异常一路穿到
-                        # API 层变成 **500 Internal Server Error**：
-                        #   ① 调用方看到 500，分不清「设备超时」还是「代码 bug」；
-                        #   ② **审计里没有 write_failed** —— 这次写入尝试
-                        #      在系统里不留任何痕迹，事后查不到「谁试过写什么」。
-                        # 写超时是现场最常见的失败，必须走正常失败路径。
-                        logger.error(
-                            "写入失败（已重试 %d 次）: %s/%s=%s — %s",
-                            max_retries, device_id, address, value, e)
-                        self._audit('write_failed', operator,
-                                    f'写入异常({kind}): {device_id}/{address}={value}'
-                                    f' — {type(e).__name__}: {e}')
-                        return {
-                            'success': False,
-                            'message': f'写入异常（已重试 {max_retries} 次）：{e}',
-                            'kind': kind,
-                            'verified': None,
-                        }
+            ok, err_res = self._dispatch_verified_write(
+                client, device_id, address, value, operator,
+                kind=kind, write_words=write_words,
+                expected_raw=expected_raw, max_retries=max_retries,
+            )
+            if not ok:
+                return err_res
 
-            if not success:
-                self._audit('write_failed', operator,
-                            f'写入失败: {device_id}/{address}={value}')
-                return {
-                    'success': False,
-                    'message': '写入操作失败'
-                }
-
-            # 回读验证
-            # ⚠️ 三条都是必须的：
-            #   1. 读**同一种对象**：写线圈就读线圈、写寄存器就读寄存器。
-            #      原来无论写什么都读保持寄存器 —— 写线圈时校验的是另一个物理对象；
-            #   2. 回读异常/拿不到值/不是新鲜数据 → **未验证 = 失败**（round 386）。
-            #      原来只把 `verified` 记成 None、`success` 仍为 True，等于
-            #      "通信断了也报写入成功"；调用方（批量启停 / 联锁动作 / API）
-            #      只看 success，会据此认为设备已经进入期望状态。
-            #   3. 寄存器按**精确值**比对。原来容差 ±1，写 100 读到 99 也算通过。
-            verified: bool | None = None
-            readback_value = None
-            verify_reason = ''
-            try:
-                # ⚠️ round 341：回读**必须是新鲜数据**。
-                #
-                # `ModbusClient` 在读取失败时会返回「最后已知良好值」并把
-                # `last_read_source` 置为 'cache'。这里原来只看 `if raw:`，
-                # 于是两个方向都会错：
-                #   ① 写失败 + 缓存里恰好是同一个值 → verified=True
-                #      → 报「写入成功且已校验」，设备其实没动；
-                #   ② 写成功 + 回读超时 → 缓存里是**旧值** → verified=False
-                #      → 误报失败，上层重试 → 对累加类寄存器**重复下发**。
-                # 判据：读回来不是 fresh，一律按「未验证」处理（None）。round 386
-                # 起未验证在返回契约上等同于失败（带原因），不再默认放行。
-                if kind == 'coil':
-                    if not hasattr(client, 'read_coils'):
-                        verify_reason = '客户端不支持线圈回读'
-                    else:
-                        raw = client.read_coils(int(address), 1)
-                        source = getattr(client, 'last_read_source', 'fresh')
-                        if not raw:
-                            verify_reason = '线圈回读无数据'
-                        elif source != 'fresh':
-                            verify_reason = f'线圈回读来自陈旧缓存（last_read_source={source!r}）'
-                        else:
-                            readback_value = bool(raw[0])
-                            verified = (readback_value == bool(value))
-                else:
-                    if not hasattr(client, 'read_holding_registers'):
-                        verify_reason = '客户端不支持寄存器回读'
-                    else:
-                        _count = len(write_words) if write_words else 1
-                        raw = client.read_holding_registers(int(address), _count)
-                        source = getattr(client, 'last_read_source', 'fresh')
-                        if not raw:
-                            verify_reason = '寄存器回读无数据'
-                        elif source != 'fresh':
-                            verify_reason = (f'寄存器回读来自陈旧缓存'
-                                             f'（last_read_source={source!r}）')
-                        elif write_words is not None:
-                            # 双寄存器点位按**字**比对（解码后比对会引入浮点误差）
-                            readback_value = [int(w) & 0xFFFF for w in raw[:_count]]
-                            verified = readback_value == write_words
-                        else:
-                            readback_value = int(raw[0])
-                            _expected = (expected_raw
-                                         if expected_raw is not None else int(value))
-                            if _reg_dtype in ('int16', 'short') and -32768 <= _expected <= 32767:
-                                verified = ((readback_value & 0xFFFF) == (_expected & 0xFFFF))
-                            else:
-                                verified = (readback_value == _expected)
-                if verified is False:
-                    verify_reason = (f'回读值 {readback_value} 与写入值 {value} 不一致')
-                    logger.warning(f"回读验证失败: 期望 {value}, 实际 {readback_value}")
-                elif verified is None:
-                    logger.warning("回读未验证（按失败处理）: %s/%s — %s",
-                                   device_id, address, verify_reason or '原因未知')
-            except Exception as e:
-                verify_reason = f'回读异常: {type(e).__name__}: {e}'
-                logger.warning("回读验证异常（按未验证=失败处理）: %s", e)
-                verified = None
-
-            # 审计
-            #
-            # ⚠️ 审计动作必须与**真实结论**一致。原来无论回读结果如何一律记
-            # `write_success` —— 回读明确证明「设备没接受该值」时，审计流里
-            # 仍是一条成功的写入记录。事故复盘时这条记录会把责任指向操作员
-            # （"他写成功了"），而现场实际没动。分类：
-            #   · 验证通过   → write_success
-            #   · 无法验证   → write_unverified（指令下发成功，但没拿到新鲜回读）
-            #   · 验证失败   → write_verify_failed（下面 success 会被置 False）
-            verify_text = ('未验证' if verified is None
-                           else ('验证通过' if verified else '验证失败'))
-            if verified is False:
-                audit_action = 'write_verify_failed'
-                audit_head = '写入回读验证失败'
-            elif verified is None:
-                audit_action = 'write_unverified'
-                audit_head = '写入已下发但未验证'
-            else:
-                audit_action = 'write_success'
-                audit_head = '写入成功'
-            self._audit(audit_action, operator,
-                        f'{audit_head}({kind}): {device_id}/{address}={value}'
-                        f'{f", 回读={readback_value}" if readback_value is not None else ""}'
-                        f', {verify_text}'
-                        + (f'，原因: {verify_reason}' if verify_reason else ''))
-
-            # round 386：**effective 只在真正验证通过时为 True**。
-            # `success` 同样只有 verified is True 才成立 —— "指令发出去了"
-            # 不等于"设备变了"；读不到/读缓存/读不一致都必须让调用方看到失败。
-            effective = verified is True
-            result = {
-                'success': effective,
-                'message': '写入成功并已回读验证' if effective else '',
-                'kind': kind,
-                'verified': verified,
-                #: 现场状态是否**确认**已改变。只有回读一致才是 True。
-                'effective': effective,
-                'warnings': list(validation.get('warnings', []))
-            }
-            if verified is False:
-                # round 322：**回读不一致必须算失败**。
-                #
-                # 原来这里只把 message 改成"写入成功，但回读验证失败"，
-                # 而 `success` 仍是 True —— 于是：
-                #   · 前端只看 `success` → 弹"写入成功"的绿条；
-                #   · 接口调用方按 2xx 判定成功 → 继续往下走。
-                # 但设备**并没有变成期望的值**。操作员以为设定值改了，
-                # 实际没有 —— 这在联锁/联锁旁路/温控这类场景是能出事的。
-                # 判据：**"没生效"就是失败**，把 `verified` 降级成 warning 是自欺。
-                result['message'] = (
-                    f'写入未生效：回读值为 {readback_value}，与写入值 {value} 不一致'
-                    f'（指令已下发，但设备未接受该值）')
-                result['warnings'].append(
-                    f'回读值 {readback_value} 与写入值 {value} 不一致')
-            elif verified is None:
-                # round 386：读不到 / 读到缓存 → 不能报成功。
-                # 原来这里 `success` 仍为 True、`effective` 也是 True
-                # （`verified is not False`），调用方会认为设备已经动作。
-                result['message'] = (
-                    '写入已下发，但回读未验证，无法确认设备已生效'
-                    f'（{verify_reason or "原因未知"}）')
-                result['warnings'].append(
-                    f'回读未验证：{verify_reason or "客户端不支持或回读失败"}')
-                result['unverified_reason'] = verify_reason or '原因未知'
-
-            return result
+            verified, readback_value, verify_reason = self._verify_write_readback(
+                client, device_id, address, value,
+                kind=kind, write_words=write_words,
+                expected_raw=expected_raw, reg_dtype=_reg_dtype,
+            )
+            return self._finalize_verified_write_result(
+                operator, device_id, address, value,
+                kind=kind, verified=verified,
+                readback_value=readback_value, verify_reason=verify_reason,
+                validation=validation,
+            )
 
         finally:
             if lock_acquired_here:
                 self.release_device_lock(device_id)
 
-    # ==================== 操作审计 ====================
+    def _prepare_verified_write(
+        self,
+        device_id: str,
+        address: int,
+        value: Any,
+        operator: str,
+        *,
+        kind: str,
+        engineering: bool,
+    ) -> tuple[Any, list[int] | None, int | None, str, dict[str, Any] | None]:
+        """校验客户端能力并把写入值编码为目标寄存器/线圈载荷。"""
+        client = self.device_manager.get_client(device_id) if self.device_manager else None
+        if not client:
+            self._audit('write_failed', operator, f'写入失败: 设备 {device_id} 客户端不存在')
+            return None, None, None, 'uint16', {
+                'success': False, 'message': f'设备 {device_id} 不存在或未连接',
+            }
+
+        if kind == 'coil':
+            if not hasattr(client, 'write_single_coil'):
+                self._audit('write_failed', operator,
+                            f'写入失败: 客户端不支持线圈写入 ({device_id}/{address})')
+                return None, None, None, 'bool', {
+                    'success': False, 'message': '该设备的客户端不支持线圈写入',
+                }
+            return client, None, None, 'bool', None
+
+        if not hasattr(client, 'write_single_register'):
+            self._audit('write_failed', operator,
+                        f'写入失败: 客户端不支持寄存器写入 ({device_id}/{address})')
+            return None, None, None, 'uint16', {
+                'success': False, 'message': '该设备的客户端不支持寄存器写入',
+            }
+
+        write_words: list[int] | None = None
+        expected_raw: int | None = None
+        reg_cfg = self._resolve_register_config(device_id, address)
+        reg_dtype = str(
+            (reg_cfg or {}).get('data_type') or (reg_cfg or {}).get('type') or 'uint16'
+        ).lower()
+
+        if engineering:
+            if reg_cfg is None:
+                self._audit('write_failed', operator,
+                            f'写入失败: 无法解析 {device_id}/{address} 的寄存器配置')
+                return None, None, None, reg_dtype, {
+                    'success': False,
+                    'message': f'设备 {device_id} 的地址 {address} 不在寄存器表中',
+                }
+            scale = try_finite_float(reg_cfg.get('scale', 1.0)) or 1.0
+            raw = to_raw(value, reg_cfg.get('scale'), reg_cfg.get('offset'))
+            order = self._device_byte_order(device_id)
+            if reg_dtype in ('float32', 'float', 'real', 'float64', 'int32', 'uint32'):
+                write_words = encode_register_words(
+                    reg_dtype, float(raw), order, original=value)
+            else:
+                expected_raw = int(round(raw))
+                if expected_raw != raw and abs(expected_raw - raw) > 1e-9:
+                    logger.info("工程值 %s 按 scale=%s 换算为 %s（非整数，四舍五入）",
+                                value, scale, expected_raw)
+        else:
+            fv = try_finite_float(value)
+            if fv is None:
+                self._audit('write_failed', operator,
+                            f'写入失败: 值不是有限数值 ({device_id}/{address}={value!r})')
+                return None, None, None, reg_dtype, {
+                    'success': False, 'message': f'写入值不是有限数值: {value!r}',
+                }
+            if not fv.is_integer():
+                self._audit('write_failed', operator,
+                            f'写入失败: 寄存器只接受整数，拒绝 {value!r} ({device_id}/{address})')
+                return None, None, None, reg_dtype, {
+                    'success': False,
+                    'message': (
+                        f'寄存器写入只接受整数值：{value!r} 会被截断成 '
+                        f'{int(fv)} —— 已拒绝。若该点位是 float32，'
+                        f'需要按双寄存器编码写入，当前接口不支持。'
+                    ),
+                }
+
+        return client, write_words, expected_raw, reg_dtype, None
+
+    def _dispatch_verified_write(
+        self,
+        client: Any,
+        device_id: str,
+        address: int,
+        value: Any,
+        operator: str,
+        *,
+        kind: str,
+        write_words: list[int] | None,
+        expected_raw: int | None,
+        max_retries: int,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """带重试下发寄存器或线圈写入；全部异常/失败时写 write_failed 审计。"""
+        success = False
+        for attempt in range(max_retries + 1):
+            try:
+                if kind == 'coil':
+                    success = client.write_single_coil(int(address), bool(value))
+                elif write_words is not None:
+                    success = self._write_registers_compat(client, int(address), write_words)
+                else:
+                    success = client.write_single_register(
+                        int(address), expected_raw if expected_raw is not None else int(value))
+                break
+            except Exception as e:
+                if attempt < max_retries:
+                    logger.warning(f"写入重试 {attempt + 1}/{max_retries}: {e}")
+                    time.sleep(0.1)
+                else:
+                    logger.error(
+                        "写入失败（已重试 %d 次）: %s/%s=%s — %s",
+                        max_retries, device_id, address, value, e)
+                    self._audit('write_failed', operator,
+                                f'写入异常({kind}): {device_id}/{address}={value}'
+                                f' — {type(e).__name__}: {e}')
+                    return False, {
+                        'success': False,
+                        'message': f'写入异常（已重试 {max_retries} 次）：{e}',
+                        'kind': kind,
+                        'verified': None,
+                    }
+
+        if not success:
+            self._audit('write_failed', operator, f'写入失败: {device_id}/{address}={value}')
+            return False, {'success': False, 'message': '写入操作失败'}
+        return True, None
+
+    @staticmethod
+    def _verify_write_readback(
+        client: Any,
+        device_id: str,
+        address: int,
+        value: Any,
+        *,
+        kind: str,
+        write_words: list[int] | None,
+        expected_raw: int | None,
+        reg_dtype: str,
+    ) -> tuple[bool | None, Any, str]:
+        """写后按物理对象回读并校验数据新鲜度（非 fresh 判未验证）。"""
+        verified: bool | None = None
+        readback_value = None
+        verify_reason = ''
+        try:
+            if kind == 'coil':
+                if not hasattr(client, 'read_coils'):
+                    verify_reason = '客户端不支持线圈回读'
+                else:
+                    raw = client.read_coils(int(address), 1)
+                    source = getattr(client, 'last_read_source', 'fresh')
+                    if not raw:
+                        verify_reason = '线圈回读无数据'
+                    elif source != 'fresh':
+                        verify_reason = f'线圈回读来自陈旧缓存（last_read_source={source!r}）'
+                    else:
+                        readback_value = bool(raw[0])
+                        verified = (readback_value == bool(value))
+            else:
+                if not hasattr(client, 'read_holding_registers'):
+                    verify_reason = '客户端不支持寄存器回读'
+                else:
+                    count = len(write_words) if write_words else 1
+                    raw = client.read_holding_registers(int(address), count)
+                    source = getattr(client, 'last_read_source', 'fresh')
+                    if not raw:
+                        verify_reason = '寄存器回读无数据'
+                    elif source != 'fresh':
+                        verify_reason = f'寄存器回读来自陈旧缓存（last_read_source={source!r}）'
+                    elif write_words is not None:
+                        readback_value = [int(w) & 0xFFFF for w in raw[:count]]
+                        verified = (readback_value == write_words)
+                    else:
+                        readback_value = int(raw[0])
+                        expected = expected_raw if expected_raw is not None else int(value)
+                        if reg_dtype in ('int16', 'short') and -32768 <= expected <= 32767:
+                            verified = ((readback_value & 0xFFFF) == (expected & 0xFFFF))
+                        else:
+                            verified = (readback_value == expected)
+
+            if verified is False:
+                verify_reason = f'回读值 {readback_value} 与写入值 {value} 不一致'
+                logger.warning(f"回读验证失败: 期望 {value}, 实际 {readback_value}")
+            elif verified is None:
+                logger.warning("回读未验证（按失败处理）: %s/%s — %s",
+                               device_id, address, verify_reason or '原因未知')
+        except Exception as e:
+            verify_reason = f'回读异常: {type(e).__name__}: {e}'
+            logger.warning("回读验证异常（按未验证=失败处理）: %s", e)
+            verified = None
+        return verified, readback_value, verify_reason
+
+    def _finalize_verified_write_result(
+        self,
+        operator: str,
+        device_id: str,
+        address: int,
+        value: Any,
+        *,
+        kind: str,
+        verified: bool | None,
+        readback_value: Any,
+        verify_reason: str,
+        validation: dict[str, Any],
+    ) -> dict[str, Any]:
+        """按回读结论落结果审计并构造统一返回结构（verified is True 才判有效）。"""
+        verify_text = ('未验证' if verified is None else ('验证通过' if verified else '验证失败'))
+        if verified is False:
+            audit_action, audit_head = 'write_verify_failed', '写入回读验证失败'
+        elif verified is None:
+            audit_action, audit_head = 'write_unverified', '写入已下发但未验证'
+        else:
+            audit_action, audit_head = 'write_success', '写入成功'
+
+        self._audit(
+            audit_action, operator,
+            f'{audit_head}({kind}): {device_id}/{address}={value}'
+            f'{f", 回读={readback_value}" if readback_value is not None else ""}'
+            f', {verify_text}'
+            + (f'，原因: {verify_reason}' if verify_reason else ''),
+        )
+
+        effective = verified is True
+        result = {
+            'success': effective,
+            'message': '写入成功并已回读验证' if effective else '',
+            'kind': kind,
+            'verified': verified,
+            'effective': effective,
+            'warnings': list(validation.get('warnings', [])),
+        }
+        if verified is False:
+            result['message'] = (
+                f'写入未生效：回读值为 {readback_value}，与写入值 {value} 不一致'
+                f'（指令已下发，但设备未接受该值）'
+            )
+            result['warnings'].append(f'回读值 {readback_value} 与写入值 {value} 不一致')
+        elif verified is None:
+            result['message'] = (
+                '写入已下发，但回读未验证，无法确认设备已生效'
+                f'（{verify_reason or "原因未知"}）'
+            )
+            result['warnings'].append(
+                f'回读未验证：{verify_reason or "客户端不支持或回读失败"}'
+            )
+            result['unverified_reason'] = verify_reason or '原因未知'
+        return result
+
+    # ==================== 操作审计（委托 ControlAuditTrail） ====================
+
+    @property
+    def _audit_file(self) -> Path:
+        return self._audit_trail.audit_file
+
+    @_audit_file.setter
+    def _audit_file(self, value: Any) -> None:
+        self._audit_trail.audit_file = Path(value)
 
     def _load_last_audit_hash(self) -> str:
-        """从落盘日志恢复链尾哈希 —— 让哈希链跨重启连续。
-
-        只倒读文件尾部 8KB：审计日志是 `deque(maxlen=50000)` + 追加文件，
-        可能几万行，没必要整读。倒读会截断首行，`json.loads` 失败就跳过，
-        这正是我们要的（那一行本来就不完整）。
-        """
-        try:
-            if not self._audit_file.exists():
-                return ''
-            size = self._audit_file.stat().st_size
-            if size <= 0:
-                return ''
-            with open(self._audit_file, 'rb') as f:
-                f.seek(max(0, size - 8192))
-                tail = f.read().decode('utf-8', 'replace')
-            for line in reversed([ln for ln in tail.splitlines() if ln.strip()]):
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                h = entry.get('hash')
-                if isinstance(h, str) and h:
-                    return h
-        except Exception as e:      # noqa: BLE001 —— 恢复失败不该挡住启动
-            logger.warning("恢复审计链尾失败，本次以空 prev 起链: %s", e)
-        return ''
+        """从落盘日志恢复链尾哈希（委托 ControlAuditTrail）。"""
+        return self._audit_trail.load_last_hash()
 
     def _audit(self, action: str, operator: str, detail: str) -> bool:
-        """记录操作审计日志。返回**是否成功落盘**（round 322）。
-
-        ## 为什么要有返回值
-
-        原来这里 `except` 只打一行 ERROR，**调用方完全不知道**。
-        于是磁盘满 / 目录只读 / 权限错的时候：操作照常执行，
-        但**没有任何记录**。事故调查时"系统里查不到"和"没发生过"没法区分，
-        这在需要自证的场景里是致命的。
-
-        现在调用方（`write_with_verification`）在**执行前**先写一条
-        `write_attempt`，写不进去就**拒绝执行**。
-
-        ## 哈希链
-
-        每条记录带 `prev`（上一条的 `hash`）与自己的 `hash`
-        （`sha256(prev + 记录内容)[:16]`）。删掉或改动中间任意一条，
-        后面的链就对不上 —— 能证明"日志没被动过"。
-        `prev` 为空串表示链的起点（或历史日志，老记录没有这两个字段）。
-        """
-        with self._audit_lock:
-            prev_hash = self._audit_last_hash
-            entry = {
-                'timestamp': datetime.now().isoformat(timespec='milliseconds'),
-                'action': action,
-                'operator': operator,
-                'detail': detail,
-                'prev': prev_hash,
-            }
-            entry['hash'] = hashlib.sha256(
-                (prev_hash + json.dumps(entry, ensure_ascii=False, sort_keys=True)
-                 ).encode('utf-8')).hexdigest()[:16]
-
-            try:
-                self._audit_file.parent.mkdir(parents=True, exist_ok=True)
-                with open(self._audit_file, 'a', encoding='utf-8') as f:
-                    f.write(json.dumps(entry, ensure_ascii=False) + '\n')
-            except Exception as e:
-                # 落盘失败：**不进内存列表、不推进链尾** —— 内存与文件保持一致，
-                # 否则接口里能看到一条"文件里没有"的记录。
-                #
-                # round 347：**日志必须带上是哪次操作**，级别升为 CRITICAL。
-                #
-                # 全仓 19 处 `_audit` 调用里只有 2 处检查了返回值
-                # （`write_with_verification` 与 `batch_control` 的 attempt），
-                # 其余 17 处（急停、旁路审批、降级、结果记录）**丢弃返回值**。
-                # 原来这里只打一行「审计日志写入失败」，不带 action/operator ——
-                # 现场看到这行也不知道「哪次操作没被记下来」，
-                # 而急停/旁路审批正是最需要自证的两类动作。
-                #
-                # 现在把三元组打进日志，级别 CRITICAL（自证缺口是严重事件）。
-                # 不在这里强制 fail-closed：急停必须执行，不能因为记不下来就不停设备；
-                # 需要 fail-closed 的调用点自己检查返回值（已由调用点决定）。
-                logger.critical(
-                    "【自证缺口】审计写入失败 —— 本次操作**不会留下任何记录**: "
-                    "action=%s operator=%s detail=%s — %s",
-                    action, operator, detail, e)
-                return False
-
-            self._audit_log.append(entry)
-            self._audit_last_hash = entry['hash']
-            return True
+        """记录操作审计日志并维护哈希链，返回是否成功落盘（委托 ControlAuditTrail）。"""
+        ok = self._audit_trail.record(action, operator, detail)
+        self._audit_last_hash = self._audit_trail.last_hash
+        return ok
 
     def get_audit_log(self, limit: int = 100, action_filter: str | None = None) -> list[dict[str, Any]]:
         """获取操作审计日志"""
-        logs = list(self._audit_log)
-        if action_filter:
-            logs = [l for l in logs if l.get('action') == action_filter]
-        return list(reversed(logs[-limit:]))
+        return self._audit_trail.query(limit=limit, action_filter=action_filter)
 
     def get_audit_stats(self) -> dict[str, Any]:
         """获取审计统计"""
-        logs = list(self._audit_log)
-        action_counts = {}
-        for log in logs:
-            action = log.get('action', 'unknown')
-            action_counts[action] = action_counts.get(action, 0) + 1
-        return {
-            'total_entries': len(logs),
-            'by_action': action_counts,
-            'estop_active': self._estop_active,
-            'active_interlocks': sum(
-                1 for t in self._interlock_states.values() if t
-            ),
-            'bypassed_interlocks': len(self._interlock_bypass)
-        }
+        return self._audit_trail.stats(
+            estop_active=self._estop_active,
+            active_interlocks=sum(1 for t in self._interlock_states.values() if t),
+            bypassed_interlocks=len(self._interlock_bypass),
+        )
 
     # ==================== 综合状态 ====================
 

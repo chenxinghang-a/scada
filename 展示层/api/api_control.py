@@ -14,6 +14,7 @@ from ._common import get_auth_manager, api_error_handler, api_error, safe_int, s
 from core.safe_numeric import try_finite_float
 from core.register_codec import coerce_coil_value
 from core.service_response import module_unavailable_response
+from ._control_pipeline import check_endpoint_safety_gates, run_verified_device_write
 
 logger = logging.getLogger(__name__)
 
@@ -364,49 +365,16 @@ def write_register(device_id):
     if not getattr(client, 'connected', False):
         return api_error(f'设备 {device_id} 未连接')
 
-    # 幂等性检查（**在主路径上**，round 322 从已删除的降级分支搬上来）
-    #
-    # 为什么必须有：设定值写入是**非幂等**的物理动作，重复下发可能让设备
-    # 连续两次改变状态（例如"启动→停止"被点了两下）。原来这段保护只写在
-    # "无安全模块"的降级分支里 —— 也就是说**保护只存在于那条不可达的路径**，
-    # 真正在跑的这条完全没有防重复。
     write_key = f"{device_id}:{address}:{value}"
-    early = _idempotency_begin(write_key)
-    if early is not None:
-        return early
-
-    # 工厂级安全校验
-    device_control = getattr(current_app, 'device_control', None)
-    if device_control is None:
-        # 无安全模块 → **拒绝写入**（fail-closed）
-        #
-        # round 322：原来这里"降级"成基础校验（只查 INT16 范围 + 地址范围），
-        # 然后直接下发。也就是说：**安全模块不可用时，急停、联锁、旁路、
-        # 二次确认、回读验证全部消失，写入照样成功** ——
-        # 而调用方看到的是同一个 200，没有任何区别。
-        # 安全层的正确降级方向是"拒绝"，不是"用弱校验继续干"。
-        _idempotency_end(write_key, success=False)
-        logger.error(
-            "拒绝写入：安全模块(device_control)不可用 —— 无法做急停/联锁/量程/回读校验。"
-            " device=%s address=%s value=%s operator=%s",
-            device_id, address, value, operator)
-        return jsonify({
-            'success': False,
-            'message': '安全模块不可用，已拒绝写入（无法执行急停/联锁/量程/回读校验）',
-        }), 503
-
-    success = False
-    try:
-        with _get_device_lock(device_id):
-            result = device_control.write_with_verification(
-                device_id, address, value, operator)
-        success = bool(result.get('success'))
-        if not success:
-            return jsonify(result), 403
-        return jsonify(result)
-    finally:
-        # 按真实结果落实幂等键：失败/异常一律撤销占位，让重试能真正下发。
-        _idempotency_end(write_key, success)
+    return run_verified_device_write(
+        device_id=device_id,
+        write_key=write_key,
+        missing_module_message='安全模块不可用，已拒绝写入（无法执行急停/联锁/量程/回读校验）',
+        idempotency_begin=_idempotency_begin,
+        idempotency_end=_idempotency_end,
+        get_device_lock=_get_device_lock,
+        invoke_write=lambda dc: dc.write_with_verification(device_id, address, value, operator),
+    )
 
 
 @control_bp.route('/devices/<device_id>/write-coil', methods=['POST'])
@@ -424,10 +392,6 @@ def write_coil(device_id):
 
     operator = request.current_user['username']
 
-    # 设备存在性/连通性交由安全层（device_control.write_with_verification）
-    # 校验：它按 device_manager + 实际客户端判定，且测试/嵌入式部署可能
-    # 没有装配 device_manager，这里硬判 404 会把合法写入挡掉。
-
     try:
         address = safe_int(address, 'address')
     except ValueError as e:
@@ -441,49 +405,18 @@ def write_coil(device_id):
     except ValueError as e:
         return api_error(str(e))
 
-    # 幂等性检查（round 369）：线圈同样是**非幂等**的物理动作，
-    # 重复下发会让启停位、阀门位抖动。原来只有 write-register 做了防重。
     write_key = f"{device_id}:coil:{address}:{bool_val}"
-    early = _idempotency_begin(write_key)
-    if early is not None:
-        return early
-
-    # 工厂级安全校验
-    device_control = getattr(current_app, 'device_control', None)
-    if device_control:
-        # ⚠️ 必须显式传 kind='coil'。
-        # 不传时 `write_with_verification` 默认按寄存器走，而 Modbus 客户端
-        # 同时具备 write_single_register / write_single_coil —— 于是「写线圈」
-        # 实际写进了**同一地址的保持寄存器**（数据字 vs 开关位，现场是两个对象）。
-        success = False
-        try:
-            with _get_device_lock(device_id):
-                result = device_control.write_with_verification(
-                    device_id, address, 1 if bool_val else 0, operator, kind='coil')
-            success = bool(result.get('success'))
-            if not success:
-                return jsonify(result), 403
-            return jsonify(result)
-        finally:
-            _idempotency_end(write_key, success)
-
-    # round 338：**无安全模块 → 拒绝写入**，与 write-register 的口径对齐。
-    #
-    # 原来这里「降级」成直接写 PLC：安全模块不可用时，急停、联锁、旁路、
-    # 回读验证**全部消失**，线圈照写 —— 而 write-register（117-135 行）
-    # 早在 round 322 就改成 503 拒绝了。
-    #
-    # 同一族的两条路径对「安全模块缺失」的处理**必须等价**，
-    # 否则等于「挑一条闸门少的路径去写」。这正是本轮「写路径收敛」要抓的形状。
-    logger.error(
-        "拒绝线圈写入：安全模块(device_control)不可用 —— 无法做急停/联锁/回读校验。"
-        " device=%s address=%s value=%s operator=%s",
-        device_id, address, value, operator)
-    _idempotency_end(write_key, success=False)
-    return jsonify({
-        'success': False,
-        'message': '安全模块不可用，已拒绝写入（无法执行急停/联锁/回读校验）',
-    }), 503
+    return run_verified_device_write(
+        device_id=device_id,
+        write_key=write_key,
+        missing_module_message='安全模块不可用，已拒绝写入（无法执行急停/联锁/回读校验）',
+        idempotency_begin=_idempotency_begin,
+        idempotency_end=_idempotency_end,
+        get_device_lock=_get_device_lock,
+        invoke_write=lambda dc: dc.write_with_verification(
+            device_id, address, 1 if bool_val else 0, operator, kind='coil',
+        ),
+    )
 
 
 @control_bp.route('/devices/<device_id>/adjust', methods=['POST'])
@@ -504,12 +437,6 @@ def adjust_device(device_id):
     except ValueError as e:
         return api_error(str(e))
 
-    # round 341：**改走安全层**，不再直接调 device_manager.adjust_device。
-    #
-    # 原实现绕过的是：急停检查、联锁检查、量程校验、审计、回读验证，
-    # 而且内部 `int(value)` 会把 1.9 静默截成 1（PLC 收到 1，界面显示 1.9）。
-    # `/write-register` 走的是 write_with_verification（这些都有），
-    # `/adjust` 却走另一条 —— 同一件事两条路、闸门不同。
     operator = request.current_user['username']
 
     device_control = getattr(current_app, 'device_control', None)
@@ -520,7 +447,6 @@ def adjust_device(device_id):
         }), 503
 
     try:
-        # 私有实现：改名/内部抛错不能漏成 500
         address = device_control._resolve_register_address(device_id, register_name)
     except Exception as e:      # noqa: BLE001
         logger.error("解析点位地址失败: device=%s register=%s: %s",
@@ -536,42 +462,28 @@ def adjust_device(device_id):
                        f'（地址未知就无法做量程与联锁校验）',
         }), 400
 
-    # 幂等性检查（round 369）：调节也是物理写入，重复提交会连续改设定值。
-    # 幂等键带操作员：不同人发同一目标值不能被当成重复提交吞掉
     write_key = f"{operator}:{device_id}:adjust:{register_name}:{value}"
-    early = _idempotency_begin(write_key)
-    if early is not None:
-        return early
-
-    success = False
-    try:
-        # round 370（BUG-052）：`/adjust` 传的是**工程值**（50.0°C），
-        # 必须让安全层按 scale/offset 换算并按 data_type 决定单/双寄存器。
-        # 原来按原始整数写：小数直接被拒（403），整数则写了未缩放的值。
-        with _get_device_lock(device_id):
-            result = device_control.write_with_verification(
-                device_id, address, value, operator, kind='register',
-                engineering=True) or {}
-        success = bool(result.get('success'))
-        payload = {
-            'success': success,
-            'message': result.get('message') or (
-                '调节成功' if success else '调节失败'),
-            # 把回读结论透传出去：前端要能区分「写成功且回读一致」
-            # 与「写成功但没读到回读值」（通信断时 verified=None）
-            'verified': result.get('verified'),
-            'value': value,
-            'address': address,
-        }
-        # ⚠️ round 369：失败必须回 4xx，不能回 200。
-        # 原来无论 result.success 真假都 return jsonify(...) ——
-        # 急停中/联锁拦截/回读不一致/超量程时前端收到的是 HTTP 200，
-        # 只看状态码的调用方会把"没写进去"当成"已经调好了"。
-        if not success:
-            return jsonify(payload), 403
-        return jsonify(payload)
-    finally:
-        _idempotency_end(write_key, success)
+    return run_verified_device_write(
+        device_id=device_id,
+        write_key=write_key,
+        missing_module_message='安全模块不可用，已拒绝调节（无法执行急停/联锁/量程/回读校验）',
+        idempotency_begin=_idempotency_begin,
+        idempotency_end=_idempotency_end,
+        get_device_lock=_get_device_lock,
+        invoke_write=lambda dc: dc.write_with_verification(
+            device_id, address, value, operator, kind='register', engineering=True,
+        ),
+        format_response=lambda res, ok: (
+            jsonify({
+                'success': ok,
+                'message': res.get('message') or ('调节成功' if ok else '调节失败'),
+                'verified': res.get('verified'),
+                'value': value,
+                'address': address,
+            }),
+            200 if ok else 403,
+        ),
+    )
 
 
 @control_bp.route('/devices/<device_id>/write-endpoint', methods=['POST'])
@@ -591,17 +503,6 @@ def write_endpoint(device_id):
 
     operator = request.current_user['username']
 
-    # ==================== 安全闸门（round 331）====================
-    #
-    # 这是 REST 型设备**唯一的写通道**，但原来**完全绕过安全层**：
-    # 直接 `device_manager.get_client()` 拿客户端就写 —— 急停中可写、
-    # 联锁触发中可写、安全审计链里没有这条记录、无回读确认。
-    # 同文件的 write-register / write-coil 都走 device_control，唯独这条漏了。
-    #
-    # 为什么不直接复用 `write_with_verification`：那个接口的语义是
-    # 「寄存器地址 + 量程 + 回读比对」，而端点写入是「HTTP path + body」，
-    # 没有寄存器地址可比对。所以这里做**同等强度的三项前置闸门**：
-    # 安全模块存在性、急停状态、目标设备的已触发联锁，以及审计落盘。
     device_control = getattr(current_app, 'device_control', None)
     if device_control is None:
         logger.error(
@@ -612,84 +513,9 @@ def write_endpoint(device_id):
             'message': '安全模块不可用，已拒绝写入（无法执行急停/联锁校验）',
         }), 503
 
-    # ⚠️ round 333：**不碰私有属性**。
-    #
-    # 初版（round 331）写的是
-    #   getattr(dc, '_estop_active', False) / '_interlock_rules' / '_interlock_bypass'
-    # —— 三处默认值**全部指向「放行」**。属性改名或缺失时（DI 替换、测试桩、
-    # 将来重构），急停中仍然可以下发端点写入，**而且没有任何告警**。
-    # 这正是本项目 330 轮反复批判的 fail-open 形状，不能自己再犯一次。
-    #
-    # 改用公共方法 `get_estop_status()` / `get_interlock_status()`；
-    # **取不到、或返回结构不符，一律 503** —— 不默认 False / 不默认空集合。
-    try:
-        estop = device_control.get_estop_status()
-    except Exception as e:      # noqa: BLE001 —— 读不到状态就不许写
-        logger.error("读取急停状态失败，拒绝端点写入: %s", e, exc_info=True)
-        return jsonify({
-            'success': False,
-            'message': '无法读取急停状态，已拒绝写入（安全状态未知不允许下发）',
-        }), 503
-    if not isinstance(estop, dict) or 'active' not in estop:
-        logger.error("急停状态接口返回格式不符: %r", estop)
-        return jsonify({
-            'success': False,
-            'message': '急停状态接口返回格式不符，已拒绝写入',
-        }), 503
-    if estop['active']:
-        logger.warning("急停状态下拒绝端点写入: device=%s endpoint=%s operator=%s",
-                       device_id, endpoint_name, operator)
-        return jsonify({
-            'success': False,
-            'message': '紧急停机状态中，禁止下发端点写入（请先解除急停）',
-        }), 403
-
-    try:
-        interlocks = device_control.get_interlock_status()
-    except Exception as e:      # noqa: BLE001
-        logger.error("读取联锁状态失败，拒绝端点写入: %s", e, exc_info=True)
-        return jsonify({
-            'success': False,
-            'message': '无法读取联锁状态，已拒绝写入（安全状态未知不允许下发）',
-        }), 503
-    if not isinstance(interlocks, dict):
-        logger.error("联锁状态接口返回格式不符: %r", type(interlocks))
-        return jsonify({
-            'success': False,
-            'message': '联锁状态接口返回格式不符，已拒绝写入',
-        }), 503
-
-    for _rule_id, _st in interlocks.items():
-        if not isinstance(_st, dict) or 'triggered' not in _st:
-            # 状态不可判定时不能按“未触发”放行（fail-open）。
-            logger.error("联锁条目结构不符，拒绝端点写入: rule=%s st=%r",
-                         _rule_id, _st)
-            return jsonify({
-                'success': False,
-                'message': f'联锁 {_rule_id} 状态不可判定，已拒绝写入',
-            }), 503
-        if 'data_trusted' in _st and _st['data_trusted'] is False and not _st.get('bypassed'):
-            logger.warning("联锁采样不可信拒绝端点写入: device=%s rule=%s operator=%s",
-                           device_id, _rule_id, operator)
-            return jsonify({
-                'success': False,
-                'message': f'联锁 {_rule_id} 采样不可信（传感器故障/超时），已拒绝下发端点写入',
-            }), 403
-        if not _st.get('triggered'):
-            continue
-        if _st.get('bypassed'):
-            continue
-        _act = _st.get('action') or {}
-        _cond = _st.get('condition') or {}
-        _act_type = _act.get('type') or _act.get('action')
-        _targets = {_act.get('device_id'), _cond.get('device_id')}
-        if device_id in _targets or _act_type == 'emergency_stop':
-            logger.warning("联锁触发中拒绝端点写入: device=%s rule=%s operator=%s",
-                           device_id, _rule_id, operator)
-            return jsonify({
-                'success': False,
-                'message': f'联锁 {_rule_id} 正在触发，禁止对该设备下发端点写入',
-            }), 403
+    blocked = check_endpoint_safety_gates(device_control, device_id, endpoint_name, operator)
+    if blocked is not None:
+        return blocked
 
     # 审计前置：写不进磁盘就不下发（round 322 的 fail-closed 原则）
     if not device_control._audit(
@@ -700,10 +526,6 @@ def write_endpoint(device_id):
             'message': '审计写入失败，拒绝下发（无法自证的操作不允许执行）',
         }), 503
 
-    # round 333：审计要**三态都记**（attempt / ok / failed）。
-    # 原来只记了 attempt —— 成功只写通用操作日志、失败（400/500/501）一条
-    # `_audit` 都没有，出事时无法自证「到底下发了没有、结果是什么」。
-    # 对照 `write_with_verification` 的口径：attempt + failed + ok 三态齐全。
     def _audit_result(ok: bool, detail: str) -> None:
         try:
             device_control._audit(
@@ -728,12 +550,6 @@ def write_endpoint(device_id):
         _audit_result(False, '端点配置不存在')
         return api_error(f'端点 {endpoint_name} 不存在', 404)
 
-    # 执行写入
-    #
-    # round 331：包一层 —— 原来这里裸调，任何异常（典型是客户端方法签名
-    # 不匹配的 TypeError）都直穿到 app.errorhandler(500)，客户端只看到
-    # `{"error": "Internal server error"}`，运维无从判断是配置错、连不上、
-    # 还是代码 bug。
     write_key = f"{device_id}:endpoint:{endpoint_name}:{method}:{value}"
 
     def _exec_endpoint_write(fn):
@@ -747,70 +563,12 @@ def write_endpoint(device_id):
         ok = False
         try:
             with _get_device_lock(device_id):
-                try:
-                    _estop = device_control.get_estop_status()
-                except Exception as e:
-                    logger.error("下发前读取急停状态失败，拒绝端点写入: %s", e, exc_info=True)
-                    _audit_result(False, '下发前无法读取急停状态')
-                    return (jsonify({
-                        'success': False,
-                        'message': '无法读取急停状态，已拒绝写入（安全状态未知不允许下发）',
-                    }), 503), None
-                if not isinstance(_estop, dict) or 'active' not in _estop:
-                    _audit_result(False, '下发前急停状态格式不符')
-                    return (jsonify({
-                        'success': False,
-                        'message': '急停状态接口返回格式不符，已拒绝写入',
-                    }), 503), None
-                if _estop['active']:
-                    logger.warning("急停状态下拒绝端点写入: device=%s endpoint=%s operator=%s",
-                                   device_id, endpoint_name, operator)
-                    _audit_result(False, '急停状态中拒绝下发')
-                    return (jsonify({
-                        'success': False,
-                        'message': '紧急停机状态中，禁止下发端点写入（请先解除急停）',
-                    }), 403), None
-                try:
-                    _interlocks = device_control.get_interlock_status()
-                except Exception as e:
-                    logger.error("下发前读取联锁状态失败，拒绝端点写入: %s", e, exc_info=True)
-                    _audit_result(False, '下发前无法读取联锁状态')
-                    return (jsonify({
-                        'success': False,
-                        'message': '无法读取联锁状态，已拒绝写入（安全状态未知不允许下发）',
-                    }), 503), None
-                if not isinstance(_interlocks, dict):
-                    _audit_result(False, '下发前联锁状态格式不符')
-                    return (jsonify({
-                        'success': False,
-                        'message': '联锁状态接口返回格式不符，已拒绝写入',
-                    }), 503), None
-                for _rid, _rst in _interlocks.items():
-                    if not isinstance(_rst, dict) or 'triggered' not in _rst:
-                        _audit_result(False, f'联锁 {_rid} 状态不可判定')
-                        return (jsonify({
-                            'success': False,
-                            'message': f'联锁 {_rid} 状态不可判定，已拒绝写入',
-                        }), 503), None
-                    if 'data_trusted' in _rst and _rst['data_trusted'] is False and not _rst.get('bypassed'):
-                        _audit_result(False, f'联锁 {_rid} 采样不可信拒绝下发')
-                        return (jsonify({
-                            'success': False,
-                            'message': f'联锁 {_rid} 采样不可信（传感器故障/超时），已拒绝下发端点写入',
-                        }), 403), None
-                    if not _rst.get('triggered') or _rst.get('bypassed'):
-                        continue
-                    _ract = _rst.get('action') or {}
-                    _rcond = _rst.get('condition') or {}
-                    _ract_type = _ract.get('type') or _ract.get('action')
-                    if device_id in {_ract.get('device_id'), _rcond.get('device_id')} or _ract_type == 'emergency_stop':
-                        logger.warning("联锁触发中拒绝端点写入: device=%s rule=%s operator=%s",
-                                       device_id, _rid, operator)
-                        _audit_result(False, f'联锁 {_rid} 触发中拒绝下发')
-                        return (jsonify({
-                            'success': False,
-                            'message': f'联锁 {_rid} 正在触发，禁止对该设备下发端点写入',
-                        }), 403), None
+                recheck_blocked = check_endpoint_safety_gates(
+                    device_control, device_id, endpoint_name, operator,
+                    on_block=lambda detail: _audit_result(False, detail),
+                )
+                if recheck_blocked is not None:
+                    return recheck_blocked, None
                 res = fn(endpoint_config, {'value': value})
             ok = bool(res.get('success')) if isinstance(res, dict) else bool(res)
             return None, res
