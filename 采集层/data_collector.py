@@ -25,6 +25,15 @@ import paths as _paths
 from core.safe_numeric import try_finite_float
 from core.engineering_units import from_raw
 from core.degradation_manager import degradation_manager
+from ._collector_quality import (
+    DataQualityAssessor,
+    SENSOR_STUCK_WINDOW_S,
+    apply_client_quality_overrides,
+    classify_device_status,
+    normalize_timestamp as _normalize_timestamp,
+    read_is_stale as _read_is_stale,
+    stale_value_timestamp as _stale_value_timestamp,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,18 +52,6 @@ _INTEL_FEATURE_NAMES = {
     'edge_decision': 'edge_decision',
     'vibration_analyzer': 'vibration_analyzer',
 }
-
-
-def _normalize_timestamp(ts):
-    """确保timestamp是datetime对象（DiskBackedQueue恢复时可能是字符串）"""
-    if isinstance(ts, str):
-        try:
-            return datetime.fromisoformat(ts)
-        except (ValueError, TypeError):
-            return datetime.now()
-    if isinstance(ts, datetime):
-        return ts
-    return datetime.now()
 
 
 # --- 智能分发关键字匹配 ---
@@ -328,111 +325,6 @@ def _has_keyword(register_name: str, keywords: tuple) -> bool:
     """检查寄存器名是否包含指定关键字"""
     name_lower = register_name.lower()
     return any(kw in name_lower for kw in keywords)
-
-
-def _read_is_stale(client) -> bool:
-    """本次读取是否由客户端的陈旧缓存兜底返回。
-
-    ``ModbusClient`` 在读取失败时会返回缓存中的最后已知良好值，此时会把
-    ``last_read_source`` 置为 ``'cache'``。返回值本身无法区分新鲜数据与
-    陈旧数据，所以采集侧必须显式查询该标记，并把数据质量码降级为
-    ``UNCERTAIN_LAST_USABLE``。
-
-    不支持该属性的客户端（如模拟客户端）视为新鲜数据。
-    """
-    return getattr(client, 'last_read_source', 'fresh') == 'cache'
-
-
-def _stale_value_timestamp(client, address: int, count: int,
-                           fallback: datetime) -> datetime:
-    """陈旧缓存值**原本**的采集时刻。
-
-    读取失败时 ``ModbusClient`` 会返回最后已知良好值，该值可能是几秒前、
-    也可能是几天前的。原实现给这类值打上 ``now()`` 的时间戳入库，操作员
-    会把几天前的旧值当成实时数据。这里用 ``get_cache_age()`` 反推真实时刻。
-
-    拿不到缓存年龄（客户端不支持 / 该地址从未成功读过）时退回 ``fallback``。
-    """
-    getter = getattr(client, 'get_cache_age', None)
-    if getter is None:
-        return fallback
-    try:
-        age = getter(address, count)
-    except Exception as e:
-        # 缓存年龄查询失败不该影响采集主流程，退回本次时间戳并留痕
-        logger.debug(f"查询缓存年龄失败 ({address},{count}): {e}")
-        return fallback
-    if age is None:
-        return fallback
-    seconds = try_finite_float(age)
-    if seconds is None:
-        return fallback
-    return fallback - timedelta(seconds=seconds)
-
-
-class DataQualityAssessor:
-    """数据质量评估器 - OPC UA质量码"""
-
-    # 质量码定义 (OPC UA标准)
-    GOOD = 192           # 0xC0 - 好
-    UNCERTAIN = 104      # 0x68 - 不确定
-    BAD = 0              # 0x00 - 坏
-    BAD_SENSOR_FAILURE = 4      # 传感器故障
-    BAD_COMM_FAILURE = 6        # 通信故障
-    BAD_OUT_OF_SERVICE = 8      # 停用
-    UNCERTAIN_SENSOR_CAL = 80   # 传感器需要校准
-    UNCERTAIN_LAST_USABLE = 64  # 最后可用值
-
-    @staticmethod
-    def assess(value: float, register_name: str, device_status: str,
-               last_value: float = None, last_time: float = None) -> int:
-        """评估数据质量
-
-        Args:
-            value: 数据值
-            register_name: 寄存器名称
-            device_status: 设备状态 ('offline', 'disconnected', 'fault', etc.)
-            last_value: 上一次的值（用于检测传感器卡死）
-            last_time: 上一次的时间戳（用于检测传感器卡死）
-
-        Returns:
-            OPC UA质量码 (int)
-        """
-
-        # 设备断开 = BAD_COMM_FAILURE
-        if device_status in ('offline', 'disconnected'):
-            return DataQualityAssessor.BAD_COMM_FAILURE
-
-        # 设备故障 = BAD_SENSOR_FAILURE
-        if device_status == 'fault':
-            return DataQualityAssessor.BAD_SENSOR_FAILURE
-
-        # 值为None/NaN = BAD
-        if value is None or (isinstance(value, float) and math.isnan(value)):
-            return DataQualityAssessor.BAD
-        # 非数值不得落到 GOOD；也避免下面 abs(value-last_value) 抛 TypeError
-        # 把整批数据带崩。
-        if isinstance(value, bool):
-            value = int(value)
-        if not isinstance(value, (int, float)):
-            return DataQualityAssessor.BAD
-        if not math.isfinite(value):
-            return DataQualityAssessor.BAD_SENSOR_FAILURE
-
-        # 值超出合理范围 = BAD_SENSOR_FAILURE
-        if isinstance(value, (int, float)):
-            if abs(value) > 1e10:  # 超大值可能是传感器故障
-                return DataQualityAssessor.BAD_SENSOR_FAILURE
-
-        # 值长时间不变 = UNCERTAIN（可能传感器卡死）
-        if (isinstance(last_value, (int, float))
-                and last_time is not None):
-            # round 264：卡死窗口是时长 → 单调时钟（墙钟回拨会让卡死永远检测不出来）
-            if abs(value - last_value) < 0.001 and time.monotonic() - last_time > SENSOR_STUCK_WINDOW_S:
-                return DataQualityAssessor.UNCERTAIN_LAST_USABLE
-
-        # 正常
-        return DataQualityAssessor.GOOD
 
 
 class DiskBackedQueue:
@@ -2509,147 +2401,26 @@ class DataCollector:
         intel_thread = threading.Thread(target=_intel_worker, daemon=True, name="intel_dispatch")
         intel_thread.start()
 
-        # 批量参数（使用模块级常量）
-
         while self.running:
-            # === 批量收集：从队列取一批数据 ===
-            batch = []
-            try:
-                # 阻塞等第一条
-                first = self.data_queue.get(timeout=1)
-                batch.append(first)
-            except queue.Empty:
-                # 安全忽略：1秒内没有新数据属正常空转，继续下一轮批量
-                continue
-
-            # 非阻塞取剩余（凑满批次或等超时）
-            deadline = time.monotonic() + BATCH_TIMEOUT_S
-            while len(batch) < BATCH_MAX and time.monotonic() < deadline:
-                try:
-                    batch.append(self.data_queue.get_nowait())
-                except queue.Empty:
-                    # 队列空了，等一小会再试
-                    remaining = deadline - time.monotonic()
-                    if remaining > 0.01:
-                        time.sleep(min(remaining, 0.05))
-                        continue
-                    break
-
+            batch = self._drain_batch()
             if not batch:
                 continue
 
-            # 修复从磁盘恢复的时间戳（字符串→datetime）
-            for item in batch:
-                if 'timestamp' in item:
-                    item['timestamp'] = _normalize_timestamp(item['timestamp'])
-
             try:
-                # === 数据质量评估（OPC UA标准） ===
-                # 按设备缓存状态，避免同一批次内重复查询（500条/10设备 → 10次而非500次）
-                _device_status_cache = {}
-                for data in batch:
-                    device_id = data.get('device_id', '')
-                    register_name = data.get('register_name', '')
-                    value = data.get('value')
-                    key = f"{device_id}:{register_name}"
+                self._assess_batch_quality(batch)
 
-                    # 获取设备状态（缓存）
-                    if device_id not in _device_status_cache:
-                        try:
-                            device_info = self.device_manager.get_device_status(device_id)
-                            device_status = 'unknown'
-                            if isinstance(device_info, dict):
-                                # 缺 connected 字段不能当作在线，否则质量评估偏乐观
-                                if not device_info.get('connected', False):
-                                    device_status = 'offline'
-                                elif device_info.get('stopped'):
-                                    device_status = 'stopped'
-                                elif device_info.get('error'):
-                                    device_status = 'fault'
-                        except Exception:
-                            device_status = 'unknown'
-                        _device_status_cache[device_id] = device_status
-
-                    # 读-用必须在同一临界区内：否则「读到 last_value」与
-                    # 「它被别人改掉」之间会出现撕裂，质量判定会基于不一致的快照。
-                    with self._tracking_lock:
-                        _prev_value = self._last_values.get(key)
-                        _prev_time = self._last_times.get(key)
-
-                    quality = DataQualityAssessor.assess(
-                        value=value,
-                        register_name=register_name,
-                        device_status=_device_status_cache[device_id],
-                        last_value=_prev_value,
-                        last_time=_prev_time
-                    )
-
-                    # 读取虽"成功"返回，但内容来自客户端陈旧缓存（设备实际
-                    # 已读不到），必须降级为 UNCERTAIN_LAST_USABLE 而不是 GOOD，
-                    # 否则操作员会把几天前的旧值当成实时数据。
-                    if (data.get('stale')
-                            and quality == DataQualityAssessor.GOOD):
-                        # 不能把已判 BAD/COMM_FAILURE 的值“升级”成 UNCERTAIN。
-                        quality = DataQualityAssessor.UNCERTAIN_LAST_USABLE
-
-                    client_q = data.get('client_quality')
-                    if client_q is not None:
-                        cq_norm = str(client_q).strip().upper()
-                        if client_q == 0 or cq_norm in (
-                            '0', 'BAD', 'BAD_COMM_FAILURE', 'BAD_SENSOR_FAILURE', 'BAD_OUT_OF_SERVICE'
-                        ):
-                            quality = DataQualityAssessor.BAD
-                        elif (
-                            client_q == DataQualityAssessor.UNCERTAIN_LAST_USABLE
-                            or cq_norm.startswith('UNCERTAIN')
-                        ) and quality == DataQualityAssessor.GOOD:
-                            quality = DataQualityAssessor.UNCERTAIN_LAST_USABLE
-
-                    data['quality'] = quality
-
-                    # 更新跟踪状态（与其他访问 _last_values/_last_times 的路径共用
-                    # 同一把 `_tracking_lock`；这两个键必须一起更新，不能只写一半）
-                    if (value is not None
-                            and isinstance(value, (int, float))
-                            and math.isfinite(value)
-                            and device_id not in self._cancelled_devices):
-                        with self._tracking_lock:
-                            # round 353：**`_last_times` 只在值变化时更新**。
-                            #
-                            # 它被 `assess()` 当作「这个 last_value 是什么时候的」用，
-                            # 而卡死判据是
-                            #   `abs(value - last_value) < 0.001 and now - last_time > 300`。
-                            # 原来这里**每次采样**都刷新它，于是 `now - last_time`
-                            # 永远约等于采样间隔（5s），**300s 的分支永远达不到** ——
-                            # 卡在恒值的传感器一直以 GOOD 入库，继续参与报警与联锁判断，
-                            # 而现场那个点位其实早就死了（这是最典型的「数据看着很稳」）。
-                            # 现在只有值真变了才重置计时，值不变就让它一直往上走。
-                            _prev = self._last_values.get(key)
-                            _changed = (_prev is None or abs(value - _prev) >= 0.001)
-                            self._last_values[key] = value
-                            if _changed or key not in self._last_times:
-                                self._last_times[key] = time.monotonic()
-
-                # === 批量写DB（单事务，比逐条快10-50倍） ===
                 db_write_ok = True
                 db_all_written = True
                 try:
-                    # round 352：**必须看返回值**。
-                    # `insert_data_batch` 原来返回 None，而「整批记录都缺字段」时
-                    # 它走 `if not valid_rows: return` 静默返回 —— 不抛异常，
-                    # 于是下面 `db_write_ok` 恒 True、`clear_persistence(batch)`
-                    # 把磁盘上唯一一份崩溃保护删掉：内存已被消费线程取走、
-                    # 磁盘副本又被删 → 这批数据彻底消失，重启也捞不回来。
                     written = self.database.insert_data_batch(batch)
                     if not written:
                         db_write_ok = False
                         db_all_written = False
-                        # round 392（Q8）：写库失败只影响"非幂等下游"是否喂数，
-                        # 不影响联锁（本周期内照常执行，见下方 intel 段）。
                         self._note_historian_write(False, '落库层拒绝整批')
                         logger.warning(
-                            "批量写入数据库返回 0 条（%d 条全被落库层拒绝），"
-                            "保留磁盘副本待重试", len(batch))
+                            "批量写入数据库返回 0 条（%d 条全被落库层拒绝），保留磁盘副本待重试",
+                            len(batch),
+                        )
                         _rc = self._requeue_failed_batch(batch)
                         if _rc['retried']:
                             self._inc_stat('requeued_db_retry', _rc['retried'])
@@ -2658,31 +2429,21 @@ class DataCollector:
                         if _rc['requeue_full']:
                             self._inc_stat('requeue_full_db_retry', _rc['requeue_full'])
                     elif written < len(batch):
-                        # 部分写入：落库层把非法值那部分静默剔除了。已写入的
-                        # 不能重投（会重复），未写入的只在磁盘副本里 —— 保留
-                        # 整批持久化文件，并在指标里把“丢了多少”显式记出来。
                         db_all_written = False
                         dropped = len(batch) - written
                         self._inc_stat('dropped_invalid_value', dropped)
-                        # 链路本身是通的（有数据落库成功），不算时序库故障；
-                        # 部分被拒属于数据质量问题，另有 dropped_invalid_value 计数。
                         self._note_historian_write(True)
                         logger.warning(
-                            "批量写入只成功 %d/%d 条（%d 条被落库层拒绝），"
-                            "保留磁盘副本以防未写入部分丢失",
-                            written, len(batch), dropped)
+                            "批量写入只成功 %d/%d 条（%d 条被落库层拒绝），保留磁盘副本以防未写入部分丢失",
+                            written, len(batch), dropped,
+                        )
                     else:
-                        # 整批落库成功 → 写库健康，连续失败计数归零/自动消警
                         self._note_historian_write(True)
                 except Exception as e:
                     db_write_ok = False
                     db_all_written = False
-                    # round 392（Q8）：连续 3 次写失败发 HISTORIAN_WRITE_ERROR，
-                    # 让值班员知道这段时间历史数据有缺口；恢复后自动消警。
                     self._note_historian_write(False, str(e))
                     logger.warning(f"批量写入数据库失败 ({len(batch)} 条): {e}")
-                    # 失败数据重新入队（标记 _db_retry 防止无限重试）。
-                    # 计数不变式：retried + dropped + requeue_full == len(batch)
                     counts = self._requeue_failed_batch(batch)
                     retried = counts['retried']
                     dropped = counts['dropped']
@@ -2691,8 +2452,6 @@ class DataCollector:
                         self._inc_stat('requeued_db_retry', retried)
                         logger.info(f"已重新入队 {retried} 条数据等待重试")
                     if dropped:
-                        # 计数落进 stats，让「本进程放弃了多少条」在 /api/metrics 之类
-                        # 的地方可查 —— 光有日志不足以做监控告警。
                         self._inc_stat('dropped_db_retry', dropped)
                         logger.error(
                             f"本进程放弃重试 {dropped} 条写库失败的数据"
@@ -2706,116 +2465,161 @@ class DataCollector:
                             f"已保留磁盘持久化文件，下次启动可恢复"
                         )
 
-                # === 报警检查（每条都要检查） ===
-                if self.alarm_manager:
-                    pass_quality = _accepts_kwarg(
-                        self.alarm_manager.check_alarm, 'quality', include_var_kw=True
-                    )
-                    for data in batch:
-                        if data.get('_db_retry'):
-                            # 重试批次首次已检查过报警；再查会重复累加触发/升级。
-                            continue
-                        try:
-                            alarm_kwargs = {
-                                'device_id': data['device_id'],
-                                'register_name': data['register_name'],
-                                'value': data['value'],
-                                'timestamp': data['timestamp'],
-                            }
-                            if pass_quality:
-                                alarm_kwargs['quality'] = data.get('quality')
-                            self.alarm_manager.check_alarm(**alarm_kwargs)
-                        except Exception as e:
-                            logger.error(f"报警检查异常: {e}")
+                self._dispatch_batch_downstream(batch, db_write_ok, intel_queue)
 
-                # === TDengine桥接（非阻塞） ===
-                # round 382：本批写库失败已重新入队，重试时会再送一遍；
-                # 非幂等下游必须等真正落库成功后再送，否则 TSDB 重复点/
-                # SPC 样本翻倍/OEE 重复计数。
-                if db_write_ok and self.realtime_bridge:
-                    for data in batch:
-                        try:
-                            self.realtime_bridge.feed(
-                                device_id=data['device_id'],
-                                register_name=data['register_name'],
-                                value=data['value'],
-                                timestamp=data['timestamp'],
-                                unit=data.get('unit', ''),
-                                protocol=data.get('protocol', ''),
-                                gateway_id=data.get('gateway_id', '')
-                            )
-                        except Exception as e:
-                            logger.error(f"TDengine桥接异常: {e}")
-
-                # === 智能层：扔进异步队列 ===
-                # round 385：安全联锁与其余智能模块**拆开**处理。
-                # * 其余模块（预测维护/OEE/SPC…）非幂等，必须"落库成功后再喂"，
-                #   否则重试批次会重复计数（round 382），保持不变；
-                # * 安全联锁是安全功能，写库失败/队列满时**仍然必须执行**。
-                #   原来 `batch if db_write_ok else ()` 把联锁一起挡在写库之后 ——
-                #   数据库一抖，整批联锁判定就静默消失。
-                for data in batch:
-                    if not db_write_ok:
-                        # 写库失败的这一轮补跑联锁；成功后仍走 intel_queue 的
-                        # 统一路径（`_dispatch_intelligence`），用标记防重复执行。
-                        if data.get('_interlock_done'):
-                            continue
-                        if self.device_control:
-                            self._safe_intel(
-                                'device_control',
-                                self.device_control.check_interlocks,
-                                data['device_id'], data['register_name'], data['value'],
-                                # round 397：质量码与采样时间是**联锁准入契约**。
-                                # 不传 = 不可信（fail-closed），断线冻结的快照
-                                # 不能再被当成"正常值"参与联锁判定。
-                                quality=data.get('quality'),
-                                updated_at=data.get('timestamp'),
-                            )
-                        data['_interlock_done'] = True
-                        continue
-                    try:
-                        if not intel_queue.full():
-                            intel_queue.put_nowait(data)
-                        else:
-                            if self.device_control and not data.get('_interlock_done'):
-                                self._safe_intel(
-                                    'device_control',
-                                    self.device_control.check_interlocks,
-                                    data['device_id'], data['register_name'], data['value'],
-                                    quality=data.get('quality'),
-                                    updated_at=data.get('timestamp'),
-                                )
-                                data['_interlock_done'] = True
-                            logger.warning(f"智能分发队列已满({intel_queue.qsize()}), 丢弃非联锁智能分发: device={data.get('device_id')}, reg={data.get('register_name')}")
-                    except Exception as e:
-                        logger.error(f"智能分发异常: {e}")
-
-                # === 所有处理完成后，清除持久化文件防崩溃恢复重复 ===
-                #
-                # 但**只有这批真的写库成功**才能清：写失败时数据刚被重新入队，
-                # 此刻它们**只存在于内存队列**里，磁盘上的副本是唯一的崩溃保护。
-                # 无条件清除 = 把它们的保护也一起抹掉（崩溃就真丢了）。
                 if db_write_ok and db_all_written and hasattr(self.data_queue, 'clear_persistence'):
-                    # 只确认本批 —— 不要清空整个文件，否则会把「已落盘但还没被
-                    # 本批取走」的新数据一起抹掉（崩溃即真丢）。
                     self.data_queue.clear_persistence(batch)
-
-                # total_collections 由 `_inc_stat('successful_collections')`
-                # 统一累加（口径 = 采集次数）；这里不再按批内条数重复累加，
-                # 否则重试批次会让它虚增。
 
             except Exception as e:
                 if self.running:
                     logger.error(f"批量数据处理异常: {e}")
-                    # 已从队列取出的批次不能凭空丢：重新入队或显式计数
                     _rc = self._requeue_failed_batch(batch)
                     if _rc['retried']:
                         self._inc_stat('requeued_exception', _rc['retried'])
                     if _rc['dropped']:
                         self._inc_stat('dropped_exception', _rc['dropped'])
                     if _rc['requeue_full']:
-                        self._inc_stat('requeue_full_exception',
-                                       _rc['requeue_full'])
+                        self._inc_stat('requeue_full_exception', _rc['requeue_full'])
+
+    def _drain_batch(self) -> list[Dict[str, Any]]:
+        """从 ``self.data_queue`` 凑出一批数据并规范化时间戳。"""
+        batch: list[Dict[str, Any]] = []
+        try:
+            batch.append(self.data_queue.get(timeout=1))
+        except queue.Empty:
+            return batch
+
+        deadline = time.monotonic() + BATCH_TIMEOUT_S
+        while len(batch) < BATCH_MAX and time.monotonic() < deadline:
+            try:
+                batch.append(self.data_queue.get_nowait())
+            except queue.Empty:
+                remaining = deadline - time.monotonic()
+                if remaining > 0.01:
+                    time.sleep(min(remaining, 0.05))
+                    continue
+                break
+
+        for item in batch:
+            if 'timestamp' in item:
+                item['timestamp'] = _normalize_timestamp(item['timestamp'])
+        return batch
+
+    def _assess_batch_quality(self, batch: list[Dict[str, Any]]) -> None:
+        """为一批采集记录计算 OPC UA 质量码并维护传感器卡死跟踪。"""
+        device_status_cache: dict[str, str] = {}
+        for data in batch:
+            device_id = data.get('device_id', '')
+            register_name = data.get('register_name', '')
+            value = data.get('value')
+            key = f"{device_id}:{register_name}"
+
+            if device_id not in device_status_cache:
+                try:
+                    device_info = self.device_manager.get_device_status(device_id)
+                    device_status_cache[device_id] = classify_device_status(device_info)
+                except Exception:
+                    device_status_cache[device_id] = 'unknown'
+
+            with self._tracking_lock:
+                prev_value = self._last_values.get(key)
+                prev_time = self._last_times.get(key)
+
+            quality = DataQualityAssessor.assess(
+                value=value,
+                register_name=register_name,
+                device_status=device_status_cache[device_id],
+                last_value=prev_value,
+                last_time=prev_time,
+            )
+            data['quality'] = apply_client_quality_overrides(
+                quality,
+                stale=bool(data.get('stale')),
+                client_quality=data.get('client_quality'),
+            )
+
+            if (value is not None
+                    and isinstance(value, (int, float))
+                    and math.isfinite(value)
+                    and device_id not in self._cancelled_devices):
+                with self._tracking_lock:
+                    prev = self._last_values.get(key)
+                    changed = (prev is None or abs(value - prev) >= 0.001)
+                    self._last_values[key] = value
+                    if changed or key not in self._last_times:
+                        self._last_times[key] = time.monotonic()
+
+    def _check_single_interlock(self, data: Dict[str, Any]) -> None:
+        """同步执行单条数据的安全联锁判定并标记防重复执行。"""
+        if data.get('_interlock_done'):
+            return
+        if self.device_control:
+            self._safe_intel(
+                'device_control',
+                self.device_control.check_interlocks,
+                data['device_id'], data['register_name'], data['value'],
+                quality=data.get('quality'),
+                updated_at=data.get('timestamp'),
+            )
+        data['_interlock_done'] = True
+
+    def _dispatch_batch_downstream(
+        self,
+        batch: list[Dict[str, Any]],
+        db_write_ok: bool,
+        intel_queue: Queue,
+    ) -> None:
+        """分发一批数据到报警引擎、TDengine 实时桥与智能/联锁流水线。"""
+        if self.alarm_manager:
+            pass_quality = _accepts_kwarg(
+                self.alarm_manager.check_alarm, 'quality', include_var_kw=True
+            )
+            for data in batch:
+                if data.get('_db_retry'):
+                    continue
+                try:
+                    alarm_kwargs = {
+                        'device_id': data['device_id'],
+                        'register_name': data['register_name'],
+                        'value': data['value'],
+                        'timestamp': data['timestamp'],
+                    }
+                    if pass_quality:
+                        alarm_kwargs['quality'] = data.get('quality')
+                    self.alarm_manager.check_alarm(**alarm_kwargs)
+                except Exception as e:
+                    logger.error(f"报警检查异常: {e}")
+
+        if db_write_ok and self.realtime_bridge:
+            for data in batch:
+                try:
+                    self.realtime_bridge.feed(
+                        device_id=data['device_id'],
+                        register_name=data['register_name'],
+                        value=data['value'],
+                        timestamp=data['timestamp'],
+                        unit=data.get('unit', ''),
+                        protocol=data.get('protocol', ''),
+                        gateway_id=data.get('gateway_id', ''),
+                    )
+                except Exception as e:
+                    logger.error(f"TDengine桥接异常: {e}")
+
+        for data in batch:
+            if not db_write_ok:
+                self._check_single_interlock(data)
+                continue
+            try:
+                if not intel_queue.full():
+                    intel_queue.put_nowait(data)
+                else:
+                    self._check_single_interlock(data)
+                    logger.warning(
+                        f"智能分发队列已满({intel_queue.qsize()}), 丢弃非联锁智能分发: "
+                        f"device={data.get('device_id')}, reg={data.get('register_name')}"
+                    )
+            except Exception as e:
+                logger.error(f"智能分发异常: {e}")
 
     def _requeue_failed_batch(self, batch: list[Dict[str, Any]]) -> Dict[str, int]:
         """写库失败后把整批重新入队，返回 ``{'retried','dropped','requeue_full'}``。
