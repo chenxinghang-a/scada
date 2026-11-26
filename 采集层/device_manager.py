@@ -16,26 +16,21 @@ from pathlib import Path
 from core.connection_pool import ConnectionPool
 from core.device_lifecycle import notify_device_removed
 from core.config_manager import load_connection_pool_settings
+from ._manager_common import (
+    brief_items as _shared_brief_items,
+    build_brief_status,
+    build_protocol_client,
+    save_devices_yaml,
+    summarize_protocols,
+)
 import paths
 
 logger = logging.getLogger(__name__)
 
 
 def _brief_items(items: Any) -> list[dict[str, str]]:
-    """把 registers/nodes/endpoints 归一成 name/unit 列表。
-
-    round 382：PUT 不校验这三个列表的元素类型，写成裸字符串时原来会在
-    `r.get(...)` 处 AttributeError —— 一台脏配置就能让 WS 批量状态推送
-    整批停摆。裸值退化成名称，不让单台设备拖垮全批。
-    """
-    out: list[dict[str, str]] = []
-    for item in items or []:
-        if isinstance(item, dict):
-            out.append({'name': item.get('name', ''),
-                        'unit': item.get('unit', '')})
-        else:
-            out.append({'name': str(item).rsplit('/', 1)[-1], 'unit': ''})
-    return out
+    """把 registers/nodes/endpoints 归一成 name/unit 列表（委托 _manager_common）。"""
+    return _shared_brief_items(items)
 
 
 def _device_stopped_state(device_id: str, client: Any) -> bool:
@@ -139,102 +134,12 @@ def _connection_signature(config: dict[str, Any] | None) -> Any:
 
 # ---- 协议工厂：根据protocol字段自动选择客户端 ----
 def _create_client(config: dict[str, Any], simulation_mode: bool, use_enhanced: bool = True):
-    """
-    根据协议类型创建对应的客户端实例
-
-    模拟模式下所有协议都使用模拟客户端，无需真实设备。
-    真实模式下按协议创建对应的真实客户端。
-
-    Args:
-        config: 设备配置字典
-        simulation_mode: 是否模拟模式
-        use_enhanced: 是否使用增强版模拟客户端（默认True）
-
-    Returns:
-        协议客户端实例
-    """
-    protocol = config.get('protocol', 'modbus_tcp')
-
-    if protocol in ('modbus_tcp', 'modbus_rtu'):
-        if simulation_mode:
-            if use_enhanced:
-                from .enhanced_simulated_client import EnhancedSimulatedModbusClient
-                return EnhancedSimulatedModbusClient(config)
-            else:
-                from .simulated_client import SimulatedModbusClient
-                return SimulatedModbusClient(config)
-        else:
-            from .modbus_client import ModbusClient
-            return ModbusClient(config)
-
-    elif protocol == 'opcua':
-        if simulation_mode:
-            if use_enhanced:
-                from .enhanced_simulated_client import EnhancedSimulatedOPCUAClient
-                return EnhancedSimulatedOPCUAClient(config)
-            else:
-                from .simulated_client import SimulatedOPCUAClient
-                return SimulatedOPCUAClient(config)
-        else:
-            from .opcua_client import OPCUAClient
-            return OPCUAClient(config)
-
-    elif protocol == 'mqtt':
-        if simulation_mode:
-            if use_enhanced:
-                from .enhanced_simulated_client import EnhancedSimulatedMQTTClient
-                return EnhancedSimulatedMQTTClient(config)
-            else:
-                from .simulated_client import SimulatedMQTTClient
-                return SimulatedMQTTClient(config)
-        else:
-            from .mqtt_client import MQTTClient
-            return MQTTClient(config)
-
-    elif protocol == 'rest':
-        if simulation_mode:
-            if use_enhanced:
-                from .enhanced_simulated_client import EnhancedSimulatedRESTClient
-                return EnhancedSimulatedRESTClient(config)
-            else:
-                from .simulated_client import SimulatedRESTClient
-                return SimulatedRESTClient(config)
-        else:
-            from .rest_client import RESTDeviceClient
-            return RESTDeviceClient(config)
-
-    elif protocol == 'custom':
-        # round 375：声明式自定义接口。**模拟模式下也连真实接口** ——
-        # 适配器本身就是"指向某个 HTTP 服务"，没有可模拟的语义；
-        # 想离线演练就把它指向本地 mock 服务。
-        # round 377：transport=plugin 走工厂插件，其余走声明式 HTTP。
-        from .adapter_spec import adapter_transport
-        if adapter_transport(config) == 'plugin':
-            from .plugin_adapter import PluginAdapterClient
-            return PluginAdapterClient(config)
-        from .custom_adapter import CustomAdapterClient
-        return CustomAdapterClient(config)
-
-    elif protocol in ('mc', 'fins'):
-        # round 370（BUG-022）：三菱 MC / 欧姆龙 FINS 已在客户端层实现，
-        # 但工厂与 SUPPORTED_PROTOCOLS 都没收它们 —— 配置里写 protocol: mc
-        # 会被判"不支持的协议"直接拒绝，现场三菱/欧姆龙设备根本接不进来。
-        if simulation_mode:
-            # 两者都是寄存器语义，模拟时复用 Modbus 模拟器（地址/类型一致）
-            if use_enhanced:
-                from .enhanced_simulated_client import EnhancedSimulatedModbusClient
-                return EnhancedSimulatedModbusClient(config)
-            from .simulated_client import SimulatedModbusClient
-            return SimulatedModbusClient(config)
-        if protocol == 'mc':
-            from .mc_client import MCClient
-            return MCClient(config)
-        from .fins_client import FINSClient
-        return FINSClient(config)
-
-    else:
-        logger.error(f"不支持的协议类型: {protocol}")
-        return None
+    """根据协议类型创建对应的客户端实例（委托 _manager_common.build_protocol_client）。"""
+    return build_protocol_client(
+        config,
+        simulation_mode=simulation_mode,
+        use_enhanced=use_enhanced,
+    )
 
 
 class DeviceManager:
@@ -445,6 +350,10 @@ class DeviceManager:
                 p = d.get('protocol', 'modbus_tcp')
                 proto_count[p] = proto_count.get(p, 0) + 1
             summary = ', '.join(f"{k}:{v}" for k, v in proto_count.items())
+            self._raw_devices = [
+                d for d in ((raw or {}).get('devices') or [])
+                if isinstance(d, dict)
+            ]
             logger.info(f"共加载 {len(target)} 个设备 ({summary})")
             return True
 
@@ -1038,36 +947,16 @@ class DeviceManager:
         return [self.get_device_status(did) for did in list(self.devices)]
 
     def _get_brief_status(self, device_id: str) -> dict[str, Any]:
-        """获取设备精简状态（仅仪表盘所需字段）"""
+        """获取设备精简状态（仅仪表盘所需字段，委托 _manager_common）。"""
         from 采集层.interfaces import IDeviceManager
         device_config = self.devices.get(device_id, {})
         client = self.clients.get(device_id)
-        connected = getattr(client, 'connected', False) if client else False
-        regs = device_config.get('registers', [])
-        nodes = device_config.get('nodes', [])
-        topics = device_config.get('topics', [])
-        endpoints = device_config.get('endpoints', [])
-        return {
-            'device_id': device_id,
-            'id': device_id,
-            'name': device_config.get('name', device_id),
-            'zone': device_config.get('zone', ''),
-            'connected': connected,
-            # round 370（BUG-022）：同上，用管理器的停机标志而不是客户端属性
-            'stopped': _device_stopped_state(device_id, client),
-            'status': 'online' if connected else 'offline',
-            'protocol': device_config.get('protocol', 'modbus_tcp'),
-            'host': device_config.get('host', device_config.get('endpoint', '')),
-            'device_category': IDeviceManager.get_device_category(device_config),
-            'registers': _brief_items(regs),
-            'nodes': _brief_items(nodes),
-            # round 370（BUG-021）：topics 允许裸字符串，直接 .get 会 AttributeError
-            'topics': [{'name': (t.get('name', '') if isinstance(t, dict)
-                                 else str(t).rsplit('/', 1)[-1]),
-                        'unit': (t.get('unit', '') if isinstance(t, dict) else '')}
-                       for t in topics],
-            'endpoints': _brief_items(endpoints),
-        }
+        category = IDeviceManager.get_device_category(device_config)
+        return build_brief_status(
+            device_id, device_config, client,
+            stopped=_device_stopped_state(device_id, client),
+            category=category, status_on_stopped='',
+        )
 
     def add_device(self, device_config: dict[str, Any]) -> bool:
         """
@@ -1230,45 +1119,15 @@ class DeviceManager:
 
     def get_protocol_summary(self) -> dict[str, int]:
         """获取各协议设备数量统计"""
-        summary = {}
-        for d in list(self.devices.values()):
-            p = d.get('protocol', 'modbus_tcp')
-            summary[p] = summary.get(p, 0) + 1
-        return summary
+        return summarize_protocols(self.devices)
 
     def get_pool_stats(self) -> dict:
         """获取连接池统计信息"""
         return self._connection_pool.get_stats()
 
     def _save_config(self) -> bool:
-        """保存设备配置到文件（线程安全 + 原子写入）。
-
-        Returns:
-            bool: 是否真的落盘成功。
-
-        ⚠️ 返回值不是装饰品。此前这个方法吞掉异常并返回 None，而
-        `展示层/api/api_devices.py::update_device` 丢掉返回值、无条件回
-        「设备 X 更新成功」—— 于是**磁盘写不进去时，用户看到成功、重启后改动消失**。
-        这正是本项目反复修的「静默假成功」。同仓的
-        `报警层/alarm_manager._save_config` 与 `智能层/energy_manager._save_config`
-        早已改成返回 bool，这里补齐口径。
-        """
-        try:
-            with self._lock:
-                config = {'devices': list(self.devices.values())}
-            config_file = paths.resolve(self.config_path)
-            config_file.parent.mkdir(parents=True, exist_ok=True)
-            # 原子写入：先写临时文件再 rename，防止崩溃时配置损坏
-            # 固定 .tmp 名会被并发写互相截断（锁只保护快照，dump 在锁外）；
-            # 加 pid+tid 让每次写入有独立临时文件。
-            import os
-            tmp_file = config_file.with_name(
-                f'{config_file.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                yaml.dump(config, f, allow_unicode=True, default_flow_style=False)
-            tmp_file.replace(config_file)
-            logger.info("设备配置已保存")
-            return True
-        except Exception as e:
-            logger.error(f"保存配置文件异常: {e}")
-            return False
+        """保存设备配置到文件（线程安全 + 原子写 + 占位符还原，委托 _manager_common）。"""
+        return save_devices_yaml(
+            self._lock, self.devices, getattr(self, '_raw_devices', []),
+            self.config_path,
+        )

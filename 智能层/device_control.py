@@ -4153,8 +4153,8 @@ class DeviceControlSafety:
                 }
 
             client, write_words, expected_raw, _reg_dtype, err_res = (
-                self._prepare_verified_write(
-                    device_id, address, value, operator,
+                DeviceControlSafety._prepare_verified_write(
+                    self, device_id, address, value, operator,
                     kind=kind, engineering=engineering,
                 )
             )
@@ -4167,21 +4167,21 @@ class DeviceControlSafety:
             if estop_reject is not None:
                 return estop_reject
 
-            ok, err_res = self._dispatch_verified_write(
-                client, device_id, address, value, operator,
+            ok, err_res = DeviceControlSafety._dispatch_verified_write(
+                self, client, device_id, address, value, operator,
                 kind=kind, write_words=write_words,
                 expected_raw=expected_raw, max_retries=max_retries,
             )
             if not ok:
                 return err_res
 
-            verified, readback_value, verify_reason = self._verify_write_readback(
+            verified, readback_value, verify_reason = DeviceControlSafety._verify_write_readback(
                 client, device_id, address, value,
                 kind=kind, write_words=write_words,
                 expected_raw=expected_raw, reg_dtype=_reg_dtype,
             )
-            return self._finalize_verified_write_result(
-                operator, device_id, address, value,
+            return DeviceControlSafety._finalize_verified_write_result(
+                self, operator, device_id, address, value,
                 kind=kind, verified=verified,
                 readback_value=readback_value, verify_reason=verify_reason,
                 validation=validation,

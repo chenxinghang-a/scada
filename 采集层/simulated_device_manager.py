@@ -14,6 +14,12 @@ from pathlib import Path
 import paths
 
 from .interfaces import IDeviceManager, IDeviceClient
+from ._manager_common import (
+    build_brief_status,
+    build_protocol_client,
+    save_devices_yaml,
+    summarize_protocols,
+)
 from core.safe_numeric import to_finite_float, try_int
 from core.engineering_units import to_raw
 from core.register_codec import (
@@ -30,12 +36,6 @@ from core.register_codec import (
 from .simulated_client import is_device_stopped
 from . import simulated_client as _simulated_client
 from .simulated_client import set_estop_state, set_device_stopped
-from .enhanced_simulated_client import (
-    EnhancedSimulatedModbusClient,
-    EnhancedSimulatedOPCUAClient,
-    EnhancedSimulatedMQTTClient,
-    EnhancedSimulatedRESTClient
-)
 
 logger = logging.getLogger(__name__)
 
@@ -317,44 +317,10 @@ class SimulatedDeviceManager(IDeviceManager):
         return client
 
     def _create_simulated_client(self, config: dict[str, Any]) -> IDeviceClient | None:
-        """
-        根据协议类型创建模拟客户端
-
-        Args:
-            config: 设备配置
-
-        Returns:
-            模拟客户端实例
-        """
-        protocol = config.get('protocol', 'modbus_tcp')
-
+        """根据协议类型创建模拟客户端（或 live_protocol 真协议客户端）。"""
         if self.live_protocol:
             return self._create_live_client(config)
-
-        if protocol in ('modbus_tcp', 'modbus_rtu'):
-            return EnhancedSimulatedModbusClient(config)
-        elif protocol == 'opcua':
-            return EnhancedSimulatedOPCUAClient(config)
-        elif protocol == 'mqtt':
-            return EnhancedSimulatedMQTTClient(config)
-        elif protocol == 'rest':
-            return EnhancedSimulatedRESTClient(config)
-        elif protocol == 'mc':
-            # 三菱MC协议使用Modbus模拟客户端（寄存器结构兼容）
-            return EnhancedSimulatedModbusClient(config)
-        elif protocol == 'fins':
-            # 欧姆龙FINS协议使用Modbus模拟客户端（寄存器结构兼容）
-            return EnhancedSimulatedModbusClient(config)
-        elif protocol == 'custom':
-            from .adapter_spec import adapter_transport
-            if adapter_transport(config) == 'plugin':
-                from .plugin_adapter import PluginAdapterClient
-                return PluginAdapterClient(config)
-            from .custom_adapter import CustomAdapterClient
-            return CustomAdapterClient(config)
-        else:
-            logger.error(f"不支持的协议类型: {protocol}")
-            return None
+        return build_protocol_client(config, simulation_mode=True, use_enhanced=True)
 
     def get_client(self, device_id: str) -> IDeviceClient | None:
         """获取设备客户端（懒创建）。
@@ -711,39 +677,17 @@ class SimulatedDeviceManager(IDeviceManager):
         return [self.get_device_status(did) for did in list(self.devices)]
 
     def _get_brief_status(self, device_id: str) -> dict[str, Any]:
-        """获取设备精简状态（仅仪表盘所需字段）"""
+        """获取设备精简状态（仅仪表盘所需字段，委托 _manager_common）。"""
         device_config = self.devices.get(device_id, {})
         client = self.clients.get(device_id)
         category = IDeviceManager.get_device_category(device_config)
-        # round 380：急停/单台停止只对 mechanical 生效（同 get_device_status）。
         stopped = (category == 'mechanical'
                    and (is_device_stopped(device_id)
                         or _simulated_client._ESTOP_ACTIVE))
-        # 仪表盘需要寄存器名来显示数值，但不需要完整配置
-        regs = device_config.get('registers', [])
-        nodes = device_config.get('nodes', [])
-        topics = device_config.get('topics', [])
-        endpoints = device_config.get('endpoints', [])
-        return {
-            'device_id': device_id,
-            'id': device_id,
-            'name': device_config.get('name', device_id),
-            'zone': device_config.get('zone', ''),
-            'connected': getattr(client, 'connected', False) if client else False,
-            'stopped': stopped,
-            'status': 'fault' if stopped else ('online' if (client and getattr(client, 'connected', False)) else 'offline'),
-            'protocol': device_config.get('protocol', 'modbus_tcp'),
-            'host': device_config.get('host', device_config.get('endpoint', '')),
-            'device_category': category,
-            'registers': [{'name': r.get('name', ''), 'unit': r.get('unit', '')} for r in regs],
-            'nodes': [{'name': n.get('name', ''), 'unit': n.get('unit', '')} for n in nodes],
-            # round 370（BUG-021）：topics 允许裸字符串，直接 .get 会 AttributeError
-            'topics': [{'name': (t.get('name', '') if isinstance(t, dict)
-                                 else str(t).rsplit('/', 1)[-1]),
-                        'unit': (t.get('unit', '') if isinstance(t, dict) else '')}
-                       for t in topics],
-            'endpoints': [{'name': e.get('name', ''), 'unit': e.get('unit', '')} for e in endpoints],
-        }
+        return build_brief_status(
+            device_id, device_config, client,
+            stopped=stopped, category=category, status_on_stopped='fault',
+        )
 
     def add_device(self, device_config: dict[str, Any]) -> bool:
         """添加设备"""
@@ -845,11 +789,7 @@ class SimulatedDeviceManager(IDeviceManager):
 
     def get_protocol_summary(self) -> dict[str, int]:
         """获取各协议设备数量统计"""
-        summary = {}
-        for d in list(self.devices.values()):
-            p = d.get('protocol', 'modbus_tcp')
-            summary[p] = summary.get(p, 0) + 1
-        return summary
+        return summarize_protocols(self.devices)
 
     def switch_simulation_mode(self, new_mode: bool) -> dict:
         """
@@ -871,32 +811,8 @@ class SimulatedDeviceManager(IDeviceManager):
         return {'success': True, 'message': '当前已是模拟模式'}
 
     def _save_config(self) -> bool:
-        """保存设备配置到文件；**返回是否真的写成功**。
-
-        ⚠️ 必须返回 bool：`展示层/api/api_devices.py::update_device` 用
-        `if not device_manager._save_config():` 判定落盘结果。
-        这里返回 None 会让「保存成功」被判成失败 —— 纯模拟模式下
-        每次改设备都回 500「未能写入配置文件」，而文件其实写好了。
-        （反向的静默错误：假失败。与统一管理器返回 bool 的口径对齐。）
-        """
-        try:
-            # 持锁取快照：API 线程正在增删时，裸 `list(self.devices.values())`
-            # 会抛 RuntimeError，被下面的 except 吞掉 → 配置静默不写盘。
-            # round 377：落盘前还原 ${VAR}（同 RealDeviceManager）
-            from core.config_manager import restore_device_placeholders
-            with self._lock:
-                devices = list(self.devices.values())
-                raw_devices = list(getattr(self, '_raw_devices', []))
-            config = {'devices': restore_device_placeholders(devices, raw_devices)}
-            config_file = paths.resolve(self.config_path)
-            config_file.parent.mkdir(parents=True, exist_ok=True)
-            # round 369：原子写（同 RealDeviceManager，理由见那边）
-            from core.config_io import dump_yaml
-            if not dump_yaml(config_file, config):
-                logger.error("[模拟] 设备配置落盘失败（原文件未被破坏）: %s", config_file)
-                return False
-            logger.info("[模拟] 设备配置已保存")
-            return True
-        except Exception as e:
-            logger.error(f"保存配置文件异常: {e}")
-            return False
+        """保存设备配置到文件（原子写 + 占位符还原，委托 _manager_common）。"""
+        return save_devices_yaml(
+            self._lock, self.devices, getattr(self, '_raw_devices', []),
+            self.config_path, label='模拟',
+        )
