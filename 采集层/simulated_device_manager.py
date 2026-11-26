@@ -14,9 +14,19 @@ from pathlib import Path
 import paths
 
 from .interfaces import IDeviceManager, IDeviceClient
-from .base_client import encode_float32_registers, encode_int32_registers
-from core.safe_numeric import to_finite_float, try_finite_float, try_int
+from core.safe_numeric import to_finite_float, try_int
 from core.engineering_units import to_raw
+from core.register_codec import (
+    FLOAT32_MAX as _FLOAT32_MAX,
+    INTEGER_RANGES as _INTEGER_RANGES,
+    checked_integer as _codec_checked_integer,
+    coerce_coil_value as _codec_coerce_coil,
+    encode_register_words,
+    is_coil_data_type,
+    read_back_coil as _codec_read_back_coil,
+    read_back_registers as _codec_read_back_registers,
+    write_registers_compat as _codec_write_registers_compat,
+)
 from .simulated_client import is_device_stopped
 from . import simulated_client as _simulated_client
 from .simulated_client import set_estop_state, set_device_stopped
@@ -28,25 +38,6 @@ from .enhanced_simulated_client import (
 )
 
 logger = logging.getLogger(__name__)
-
-#: 同 RealDeviceManager：整数点位可写范围，超范围拒绝而不是静默回绕。
-_INTEGER_RANGES = {
-    'uint16': (0, 0xFFFF),
-    'uint': (0, 0xFFFF),
-    'word': (0, 0xFFFF),
-    'int16': (-0x8000, 0x7FFF),
-    'int': (-0x8000, 0x7FFF),
-    'short': (-0x8000, 0x7FFF),
-    'uint32': (0, 0xFFFFFFFF),
-    'int32': (-0x80000000, 0x7FFFFFFF),
-}
-
-_FLOAT32_MAX = 3.4028234663852886e38
-
-#: 线圈写入的字面量白名单。`bool("0")` / `bool("false")` 都是 True，
-#: `bool(2)` 也是 True —— 强转会把手里的"关闭"下发成"开启"。
-_TRUE_LITERALS = {'1', 'true', 'on', 'yes', 'enabled'}
-_FALSE_LITERALS = {'0', 'false', 'off', 'no', 'disabled', ''}
 
 
 class SimulatedDeviceManager(IDeviceManager):
@@ -415,81 +406,27 @@ class SimulatedDeviceManager(IDeviceManager):
     @staticmethod
     def _read_back_registers(client: Any, address: int,
                              expected_words: list[int]) -> tuple[bool, str]:
-        """写后逐字回读并与期望值比较（模拟层同样不允许"只发不读"）。"""
-        reader = getattr(client, 'read_holding_registers', None)
-        if not callable(reader):
-            return False, '客户端不支持寄存器回读，无法确认写入结果'
-        for offset, want in enumerate(expected_words):
-            addr = address + offset
-            try:
-                values = reader(addr, 1)
-            except Exception as exc:          # noqa: BLE001
-                return False, f'回读寄存器 {addr} 异常: {exc}'
-            if not values:
-                return False, f'回读寄存器 {addr} 无数据，无法确认写入'
-            actual = int(values[0]) & 0xFFFF
-            expected = int(want) & 0xFFFF
-            if actual != expected:
-                return False, (f'回读不一致：寄存器 {addr} 写入 {expected}，'
-                               f'读回 {actual}')
-        return True, ''
+        """写后逐字回读并与期望值比较（委托 core.register_codec）。"""
+        return _codec_read_back_registers(client, address, expected_words)
 
     @staticmethod
     def _read_back_coil(client: Any, address: int,
                         expected: bool) -> tuple[bool, str]:
-        """写后回读线圈并与期望值比较。"""
-        reader = getattr(client, 'read_coils', None)
-        if not callable(reader):
-            return False, '客户端不支持线圈回读，无法确认写入结果'
-        try:
-            values = reader(address, 1)
-        except Exception as exc:              # noqa: BLE001
-            return False, f'回读线圈 {address} 异常: {exc}'
-        if not values:
-            return False, f'回读线圈 {address} 无数据，无法确认写入'
-        actual = bool(values[0])
-        if actual != bool(expected):
-            return False, (f'回读不一致：线圈 {address} 写入 {bool(expected)}，'
-                           f'读回 {actual}')
-        return True, ''
+        """写后回读线圈并与期望值比较（委托 core.register_codec）。"""
+        return _codec_read_back_coil(client, address, expected)
 
     @staticmethod
     def _coerce_coil_value(value: Any) -> bool | None:
-        """把线圈设定值解析成 bool；非法值返回 None（不做强转）。
-
-        允许：bool / 0、1 的数值 / 常见字面量字符串。
-        拒绝：2、-1、0.5、NaN、'maybe' —— `bool()` 会把这些全变成
-        True（`bool("false")` 也是 True），等于把手里的关闭下发成开启。
-        """
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, (int, float)):
-            number = try_finite_float(value)
-            if number is None:
-                return None
-            if number == 0:
-                return False
-            if number == 1:
-                return True
+        """把线圈设定值解析成 bool；非法值返回 None（委托 core.register_codec）。"""
+        try:
+            return _codec_coerce_coil(value, allow_empty=True)
+        except ValueError:
             return None
-        if isinstance(value, str):
-            text = value.strip().lower()
-            if text in _TRUE_LITERALS:
-                return True
-            if text in _FALSE_LITERALS:
-                return False
-        return None
 
     @staticmethod
     def _checked_integer(dt: str, raw_value: float, original) -> int:
         """换算后的原始值取整并按位宽校验，超范围抛 ValueError。"""
-        low, high = _INTEGER_RANGES[dt]
-        number = int(round(raw_value))
-        if not low <= number <= high:
-            raise ValueError(
-                f'设定值 {original} 换算为 {number}，超出 {dt} 可写范围 '
-                f'[{low}, {high}]')
-        return number
+        return _codec_checked_integer(dt, raw_value, original)
 
     def stop_device(self, device_id: str, write: bool = True) -> bool:
         """停止指定设备（仅限机械类）。
@@ -530,18 +467,8 @@ class SimulatedDeviceManager(IDeviceManager):
     @staticmethod
     def _write_registers_compat(client: Any, address: int,
                                 values: list[int]) -> bool:
-        """连续写多个寄存器，兼容只有单寄存器能力的客户端（round 370）。"""
-        fn = getattr(client, 'write_multiple_registers', None)
-        if callable(fn):
-            try:
-                return bool(fn(address, [int(v) & 0xFFFF for v in values]))
-            except NotImplementedError:
-                pass
-        ok = True
-        for offset, word in enumerate(values):
-            ok = bool(client.write_single_register(address + offset,
-                                                   int(word) & 0xFFFF)) and ok
-        return ok
+        """连续写多个寄存器，兼容只有单寄存器能力的客户端（委托 core.register_codec）。"""
+        return _codec_write_registers_compat(client, address, values)
 
     def adjust_device(self, device_id: str, register_name: str, value: float) -> dict:
         """调节设备参数（**真的写进模拟客户端并回读确认**）。
@@ -605,7 +532,7 @@ class SimulatedDeviceManager(IDeviceManager):
         # 工程值 → 原始寄存器值
         data_type = str(target.get('data_type', 'uint16')).lower()
 
-        if data_type in ('bool', 'boolean', 'coil'):
+        if is_coil_data_type(data_type):
             # 线圈点位按字面量解析（`bool("false")` / `bool(2)` 都是 True）。
             coil_value = self._coerce_coil_value(value)
             if coil_value is None:
@@ -623,14 +550,9 @@ class SimulatedDeviceManager(IDeviceManager):
                 return {'success': False,
                         'message': f'设定值非法: {value!r}（{_invalid_reason}）'}
 
-            scale = try_finite_float(target.get('scale', 1.0))
-            if scale is None:
-                scale = 1.0
-            offset = try_finite_float(target.get('offset', 0.0))
-            if offset is None:
-                offset = 0.0
-            # 0585：value 非数值 / scale=0 时 to_raw 抛 ValueError；round 380 再把
-            # 结果也校验一遍 —— 极端 value/scale 组合会算出 inf。
+            scale = target.get('scale', 1.0)
+            offset = target.get('offset', 0)
+            # 反向换算统一走 `core.engineering_units.to_raw`（拒绝非法 scale/inf），与真实侧对齐。
             try:
                 raw_value = to_raw(numeric_value, scale, offset)
                 raw_value = to_finite_float(raw_value, 'raw value')
@@ -641,44 +563,19 @@ class SimulatedDeviceManager(IDeviceManager):
 
         with self._device_lock(device_id):
             try:
+                if _simulated_client._ESTOP_ACTIVE and IDeviceManager.get_device_category(config) == 'mechanical':
+                    return {'success': False, 'message': f'紧急停机生效中，拒绝调节机械设备 {device_id}'}
                 byte_order = config.get('byte_order', 'ABCD')
-                if data_type in ('bool', 'boolean', 'coil'):
+                if is_coil_data_type(data_type):
                     ok = client.write_single_coil(address, coil_value)
                     verify = (lambda: self._read_back_coil(
                         client, address, coil_value))
-                elif data_type in ('float32', 'float', 'real'):
-                    if abs(raw_value) > _FLOAT32_MAX:
-                        return {'success': False,
-                                'message': (f'设定值 {value} 超出 float32 可表示范围'
-                                            f'（±{_FLOAT32_MAX:.3e}）')}
-                    regs = encode_float32_registers(float(raw_value), byte_order)
-                    # round 370（BUG-008）：**不能用 hasattr 判断**。
-                    # 基类 `ModbusClientInterface` 定义了 `write_multiple_registers`
-                    # 且直接 raise NotImplementedError，模拟客户端没重写它 ——
-                    # `hasattr` 恒为 True，一调即崩，float32 设定值 100% 失败。
-                    ok = self._write_registers_compat(client, address, regs)
-                    verify = (lambda: self._read_back_registers(
-                        client, address, regs))
-                elif data_type in ('int32', 'uint32'):
-                    # round 370（BUG-010）：32 位整数必须写两个寄存器。
-                    regs = encode_int32_registers(
-                        self._checked_integer(data_type, raw_value, value),
-                        byte_order, signed=(data_type == 'int32'))
-                    ok = self._write_registers_compat(client, address, regs)
-                    verify = (lambda: self._read_back_registers(
-                        client, address, regs))
-                elif data_type in _INTEGER_RANGES:
-                    # round 380：先校验范围，再按补码编码；不再 `& 0xFFFF` 回绕。
-                    word = self._checked_integer(
-                        data_type, raw_value, value) & 0xFFFF
-                    ok = client.write_single_register(address, word)
-                    verify = (lambda: self._read_back_registers(
-                        client, address, [word]))
                 else:
-                    logger.error("[模拟] 设备 %s 的 data_type=%r 不支持写入",
-                                 config.get('id'), data_type)
-                    return {'success': False,
-                            'message': f'data_type={data_type!r} 不支持写入'}
+                    regs = encode_register_words(
+                        data_type, raw_value, byte_order, original=value)
+                    ok = self._write_registers_compat(client, address, regs)
+                    verify = (lambda: self._read_back_registers(
+                        client, address, regs))
             except Exception as e:          # noqa: BLE001
                 logger.error("[模拟] 设备 %s 调节 %s 失败: %s",
                              device_id, register_name, e)
@@ -698,7 +595,7 @@ class SimulatedDeviceManager(IDeviceManager):
             # 同步设定点覆盖值，确保后续采集读回的就是这个值
             # （线圈不是工艺设定值，不参与覆盖）
             sim = getattr(client, 'behavior_simulator', None)
-            if (data_type not in ('bool', 'boolean', 'coil')
+            if (not is_coil_data_type(data_type)
                     and sim is not None
                     and hasattr(sim, 'set_point_override')):
                 try:

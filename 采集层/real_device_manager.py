@@ -11,11 +11,6 @@ from typing import Any
 from pathlib import Path
 
 from .interfaces import IDeviceManager, IDeviceClient
-from .base_client import (
-    encode_float32_registers,
-    encode_float64_registers,
-    encode_int32_registers,
-)
 from .modbus_client import ModbusClient
 from .opcua_client import OPCUAClient
 from .mqtt_client import MQTTClient
@@ -24,24 +19,19 @@ import paths
 from core.safe_numeric import to_finite_float, try_int
 from core.device_lifecycle import notify_device_removed
 from core.engineering_units import to_raw
+from core.register_codec import (
+    FLOAT32_MAX as _FLOAT32_MAX,
+    INTEGER_RANGES as _INTEGER_RANGES,
+    checked_integer as _codec_checked_integer,
+    coerce_coil_value as _codec_coerce_coil,
+    encode_register_words,
+    is_coil_data_type,
+    read_back_coil as _codec_read_back_coil,
+    read_back_registers as _codec_read_back_registers,
+    write_registers_compat as _codec_write_registers_compat,
+)
 
 logger = logging.getLogger(__name__)
-
-#: 整数点位的**可写范围**。超范围必须明确拒绝 —— 原来用 `& 0xFFFF`
-#: 截断会把 65536 写成一个完全不同的数（静默回绕），操作员拿到的是"成功"。
-_INTEGER_RANGES = {
-    'uint16': (0, 0xFFFF),
-    'uint': (0, 0xFFFF),
-    'word': (0, 0xFFFF),
-    'int16': (-0x8000, 0x7FFF),
-    'int': (-0x8000, 0x7FFF),
-    'short': (-0x8000, 0x7FFF),
-    'uint32': (0, 0xFFFFFFFF),
-    'int32': (-0x80000000, 0x7FFFFFFF),
-}
-
-#: IEEE-754 单精度可表示的最大有限值（`struct.pack('>f', 1e39)` 会 OverflowError）
-_FLOAT32_MAX = 3.4028234663852886e38
 
 
 def create_protocol_client(config: dict[str, Any]) -> IDeviceClient | None:
@@ -452,63 +442,14 @@ class RealDeviceManager(IDeviceManager):
     @staticmethod
     def _read_back_registers(client: Any, address: int,
                              expected_words: list[int]) -> tuple[bool, str]:
-        """写后逐字回读寄存器并与期望值比较。
-
-        逐字（count=1）而不是一次读多字：模拟客户端只在单字读取时返回
-        「刚写入的值」，多字读取会落回仿真曲线 —— 一次读多字在模拟侧会
-        把正确写入判成失败。
-
-        Returns:
-            ``(True, '')`` 或 ``(False, 失败原因)``。**任何无法确认的情况
-            （无读方法 / 读异常 / 陈旧缓存 / 无数据）一律算失败**。
-        """
-        reader = getattr(client, 'read_holding_registers', None)
-        if not callable(reader):
-            return False, '客户端不支持寄存器回读，无法确认写入结果'
-
-        for offset, want in enumerate(expected_words):
-            addr = address + offset
-            try:
-                values = reader(addr, 1)
-            except Exception as exc:          # noqa: BLE001
-                return False, f'回读寄存器 {addr} 异常: {exc}'
-            # ModbusClient 读失败会返回陈旧缓存；源码注释明确指出返回值本身
-            # 无法区分新鲜度，必须看 `last_read_source`。
-            source = getattr(client, 'last_read_source', None)
-            if isinstance(source, str) and source != 'fresh':
-                return False, (f'回读寄存器 {addr} 不是新鲜数据'
-                               f'(source={source})，无法确认写入')
-            if not values:
-                return False, f'回读寄存器 {addr} 无数据，无法确认写入'
-            actual = int(values[0]) & 0xFFFF
-            expected = int(want) & 0xFFFF
-            if actual != expected:
-                return False, (f'回读不一致：寄存器 {addr} 写入 {expected}，'
-                               f'读回 {actual}')
-        return True, ''
+        """写后逐字回读寄存器并与期望值比较（委托 core.register_codec）。"""
+        return _codec_read_back_registers(client, address, expected_words)
 
     @staticmethod
     def _read_back_coil(client: Any, address: int,
                         expected: bool) -> tuple[bool, str]:
-        """写后回读线圈并与期望值比较（无法确认一律失败）。"""
-        reader = getattr(client, 'read_coils', None)
-        if not callable(reader):
-            return False, '客户端不支持线圈回读，无法确认写入结果'
-        try:
-            values = reader(address, 1)
-        except Exception as exc:              # noqa: BLE001
-            return False, f'回读线圈 {address} 异常: {exc}'
-        source = getattr(client, 'last_read_source', None)
-        if isinstance(source, str) and source != 'fresh':
-            return False, (f'回读线圈 {address} 不是新鲜数据(source={source})，'
-                           f'无法确认写入')
-        if not values:
-            return False, f'回读线圈 {address} 无数据，无法确认写入'
-        actual = bool(values[0])
-        if actual != bool(expected):
-            return False, (f'回读不一致：线圈 {address} 写入 {bool(expected)}，'
-                           f'读回 {actual}')
-        return True, ''
+        """写后回读线圈并与期望值比较（委托 core.register_codec）。"""
+        return _codec_read_back_coil(client, address, expected)
 
     def _write_and_verify(self, client: Any, kind: str, address: int,
                           value) -> tuple[bool, str]:
@@ -742,23 +683,8 @@ class RealDeviceManager(IDeviceManager):
     @staticmethod
     def _write_registers_compat(client: Any, address: int,
                                 values: list[int]) -> bool:
-        """连续写多个寄存器，兼容只有单寄存器能力的客户端。
-
-        `ModbusClientInterface.write_multiple_registers` 是**抽象实现**
-        （直接 `raise NotImplementedError`），所以 `hasattr()` 判断不可靠。
-        这里先真调一次，不支持时退化为逐字写（地址递增）。
-        """
-        fn = getattr(client, 'write_multiple_registers', None)
-        if callable(fn):
-            try:
-                return bool(fn(address, [int(v) & 0xFFFF for v in values]))
-            except NotImplementedError:
-                pass
-        ok = True
-        for offset, word in enumerate(values):
-            ok = bool(client.write_single_register(address + offset,
-                                                   int(word) & 0xFFFF)) and ok
-        return ok
+        """连续写多个寄存器，兼容只有单寄存器能力的客户端（委托 core.register_codec）。"""
+        return _codec_write_registers_compat(client, address, values)
 
     def adjust_device(self, device_id: str, register_name: str, value: float) -> dict:
         """
@@ -807,7 +733,7 @@ class RealDeviceManager(IDeviceManager):
 
         data_type = target_reg.get('data_type', 'uint16')
         dt = str(data_type).lower()
-        is_coil_type = dt in ('bool', 'boolean', 'coil')
+        is_coil_type = is_coil_data_type(dt)
 
         # NaN/Inf 必须在任何换算/取整之前拦掉：`int(nan)` 抛 ValueError，
         # 但范围校验对 NaN 恒为 False（NaN 与任何数比较都 False），
@@ -870,47 +796,10 @@ class RealDeviceManager(IDeviceManager):
                     return {'success': True, 'message': f'{register_name} 设置为 {coil_value}'}
 
                 byte_order = config.get('byte_order', 'ABCD')
-                if dt in ('float32', 'float', 'real'):
-                    # round 369：**必须按设备 byte_order 编码**。
-                    # 原来硬编码 `struct.pack('>f', ...)`（等价 ABCD），
-                    # 对 CDAB/BADC/DCBA 的 PLC（如施耐德 M340）等于把高低字
-                    # 写反 —— 设定温度 50.0 会被设备解释成完全不同的数。
-                    #
-                    # round 370（BUG-009/010）：**不能再调 `write_float32(address, value)`**。
-                    # FINS/MC 的这个方法是 `write_float32(area, address, value)`
-                    # （区域名是第一个参数），两参调用直接 TypeError；而且
-                    # int32/uint32 落进 else 分支只写一个 16 位寄存器（高字丢失）。
-                    # 统一走「编码成字 → 多寄存器写」，三家协议共用同一条路径。
-                    if abs(raw_value) > _FLOAT32_MAX:
-                        return {'success': False,
-                                'message': (f'设定值 {value} 超出 float32 可表示范围'
-                                            f'（±{_FLOAT32_MAX:.3e}）')}
-                    expected_words = encode_float32_registers(
-                        float(raw_value), byte_order)
-                    success = self._write_registers_compat(
-                        client, address, expected_words)
-                elif dt == 'float64':
-                    expected_words = encode_float64_registers(
-                        float(raw_value), byte_order)
-                    success = self._write_registers_compat(
-                        client, address, expected_words)
-                elif dt in ('int32', 'uint32'):
-                    expected_words = encode_int32_registers(
-                        self._checked_integer(dt, raw_value, value),
-                        byte_order, signed=(dt == 'int32'))
-                    success = self._write_registers_compat(
-                        client, address, expected_words)
-                elif dt in ('uint16', 'int16', 'word', 'uint', 'int', 'short'):
-                    # round 380：先做范围校验，**不再用 `& 0xFFFF` 静默回绕**。
-                    # int16 的负值再转成 16 位补码（这是编码，不是回绕）。
-                    word = self._checked_integer(dt, raw_value, value) & 0xFFFF
-                    expected_words = [word]
-                    success = client.write_single_register(address, word)
-                else:
-                    logger.error("[真实] 设备 %s 的 data_type=%r 不支持单寄存器写入",
-                                 config.get('id'), dt)
-                    return {'success': False,
-                            'message': f'data_type={dt!r} 不支持单寄存器写入'}
+                expected_words = encode_register_words(
+                    dt, raw_value, byte_order, original=value)
+                success = self._write_registers_compat(
+                    client, address, expected_words)
 
                 if not success:
                     return {'success': False, 'message': '写入失败'}
@@ -932,33 +821,13 @@ class RealDeviceManager(IDeviceManager):
 
     @staticmethod
     def _coerce_coil_setpoint(value: Any) -> bool:
-        """将调节值规范化为布尔线圈值；非有限值或未知文本一律拒绝。"""
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, (int, float)):
-            return to_finite_float(value) != 0.0
-        if isinstance(value, str):
-            token = value.strip().lower()
-            if token in ('1', 'true', 'on', 'yes'):
-                return True
-            if token in ('0', 'false', 'off', 'no'):
-                return False
-        raise ValueError(f'无法解析为线圈开关值: {value!r}')
+        """将调节值规范化为布尔线圈值（委托 core.register_codec）。"""
+        return _codec_coerce_coil(value)
 
     @staticmethod
     def _checked_integer(dt: str, raw_value: float, original) -> int:
-        """把换算后的原始值收敛成整数并校验位宽，超范围抛 `ValueError`。
-
-        **不能**用 `& 0xFFFF` 把超范围值截断后写进 PLC —— 65536 会变成 0，
-        -1 写进 uint16 会变成 65535，操作员只看到「设置成功」。
-        """
-        low, high = _INTEGER_RANGES[dt]
-        number = int(round(raw_value))
-        if not low <= number <= high:
-            raise ValueError(
-                f'设定值 {original} 换算为 {number}，超出 {dt} 可写范围 '
-                f'[{low}, {high}]')
-        return number
+        """把换算后的原始值收敛成整数并校验位宽（委托 core.register_codec）。"""
+        return _codec_checked_integer(dt, raw_value, original)
 
     def connect_device(self, device_id: str) -> bool:
         """连接设备（含退避逻辑）"""

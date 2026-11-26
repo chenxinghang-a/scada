@@ -12,6 +12,7 @@ from flask import Blueprint, jsonify, request, current_app
 from 用户层.auth import jwt_required, role_required
 from ._common import get_auth_manager, api_error_handler, api_error, safe_int, safe_float, clamp_limit
 from core.safe_numeric import try_finite_float
+from core.register_codec import coerce_coil_value
 from core.service_response import module_unavailable_response
 
 logger = logging.getLogger(__name__)
@@ -434,11 +435,11 @@ def write_coil(device_id):
     if address < REGISTER_ADDRESS_MIN or address > REGISTER_ADDRESS_MAX:
         return api_error(f'线圈地址超出范围 ({REGISTER_ADDRESS_MIN}-{REGISTER_ADDRESS_MAX})')
 
-    # 统一布尔值转换（字符串 "false"/"0" 也应视为 False）
-    if isinstance(value, str):
-        bool_val = value.lower() not in ('false', '0', 'no', '')
-    else:
-        bool_val = bool(value)
+    # 统一严格布尔解析（拒绝 'off'/'maybe'/2 被误强转为 True）
+    try:
+        bool_val = coerce_coil_value(value)
+    except ValueError as e:
+        return api_error(str(e))
 
     # 幂等性检查（round 369）：线圈同样是**非幂等**的物理动作，
     # 重复下发会让启停位、阀门位抖动。原来只有 write-register 做了防重。

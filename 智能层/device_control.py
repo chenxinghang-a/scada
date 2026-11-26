@@ -38,7 +38,7 @@ import paths
 from core.safe_numeric import to_finite_float, try_finite_float, try_int
 from core.engineering_units import to_raw
 from core.action_result import is_failure
-from 采集层.base_client import encode_float32_registers, encode_int32_registers
+from core.register_codec import encode_register_words, write_registers_compat as _shared_write_registers_compat
 from 采集层.interfaces import IDeviceManager
 
 try:
@@ -3977,14 +3977,10 @@ class DeviceControlSafety:
         # 本仓库原来有 5 份 `(value-offset)/scale`，其中两份漏换算、
         # 一份双算。scale=0 也由它显式报错，不再静默当成 1.0。
         _raw = to_raw(value, reg_cfg.get('scale'), reg_cfg.get('offset'))
-        _scale = try_finite_float(reg_cfg.get('scale', 1.0)) or 1.0
         _dtype = str(reg_cfg.get('data_type', 'uint16')).lower()
         _order = self._device_byte_order(device_id)
-        if _dtype in ('float32', 'float', 'real'):
-            return encode_float32_registers(float(_raw), _order), 0
-        if _dtype in ('int32', 'uint32'):
-            return (encode_int32_registers(int(round(_raw)), _order,
-                                           signed=(_dtype == 'int32')), 0)
+        if _dtype in ('float32', 'float', 'real', 'float64', 'int32', 'uint32'):
+            return encode_register_words(_dtype, float(_raw), _order, original=value), 0
         return None, int(round(_raw))
 
     def _device_byte_order(self, device_id: str) -> str:
@@ -3995,17 +3991,7 @@ class DeviceControlSafety:
     def _write_registers_compat(client: Any, address: int,
                                 words: list[int]) -> bool:
         """连续写多个寄存器；客户端不支持时逐字退化写入。"""
-        fn = getattr(client, 'write_multiple_registers', None)
-        if callable(fn):
-            try:
-                return bool(fn(address, [int(w) & 0xFFFF for w in words]))
-            except NotImplementedError:
-                pass
-        ok = True
-        for offset, word in enumerate(words):
-            ok = bool(client.write_single_register(address + offset,
-                                                   int(word) & 0xFFFF)) and ok
-        return ok
+        return _shared_write_registers_compat(client, address, words)
 
     def _rollback_control_start(self, device_id: str,
                                 operator: str) -> dict[str, Any]:
