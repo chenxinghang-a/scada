@@ -14,7 +14,23 @@ from core.safe_numeric import to_int
 from core.device_lifecycle import notify_device_removed
 from core.device_templates import load_custom_templates, merge_templates
 from 采集层.adapter_spec import AdapterConfigError, AdapterSpec
+from 采集层._manager_common import build_protocol_client
 from ._common import get_auth_manager, api_error_handler, api_error, safe_int
+from ._device_templates import BUILTIN_DEVICE_TEMPLATES
+from ._device_topology import (
+    _TOPO_GAP_X,
+    _TOPO_GAP_Y,
+    _TOPO_KEY_VALUE_LIMIT,
+    _TOPO_LAYER_GAP,
+    _TOPO_NODE_H,
+    _TOPO_NODE_W,
+    _TOPO_PAD,
+    device_points as _device_points,
+    layout_line as _layout_line,
+    load_topology_skeleton as _load_topology_skeleton,
+    pick_key_values as _pick_key_values,
+    status_of as _status_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,280 +70,7 @@ def get_devices():
     return jsonify({'devices': devices})
 
 
-# ==================== 拓扑 ====================
-#
-# 为什么拓扑要后端算布局，而不是前端硬编码坐标：
-#
-# 之前 industry40.html 里有一张 `TWIN_DEVICE_MAP`，硬编码 7 台设备 + 手填像素坐标。
-# 结果：42 台设备里只有 7 台出现在图上，其余的全挤在别处按 id 字母序平铺 ——
-# 就是用户看到的「乱成一坨」。设备一多、一改名，图立刻失真，而且**没有报错**。
-#
-# 现在：结构从配置来（devices_*.yaml 的 workshop/line/stage/role + topology.yaml
-# 的工序顺序），坐标由这里算。加设备只需改配置，图自动长出来。
-
-#: 节点盒尺寸与间距（前端按这个画，后端按这个算坐标，两边不会错位）
-_TOPO_NODE_W = 136
-_TOPO_NODE_H = 74
-_TOPO_GAP_X = 58
-_TOPO_GAP_Y = 18
-#: 上边距要留出工序标题的位置（14px 字高 + 余量）。
-#: 坐标全由后端算，前端不再做「画布 padding + 节点 margin」的二次偏移 ——
-#: 那种偏移在控制层分隔带那里会算错（band 用节点 y，节点 y 又要加 margin）。
-_TOPO_PAD = 30
-#: 控制层/仪表层单独成行时，与设备层之间的额外间隔
-_TOPO_LAYER_GAP = 34
-
-#: 一台设备在图上最多带几个关键读数（多了挤成一团，少了看不出状态）
-_TOPO_KEY_VALUE_LIMIT = 2
-
-
-def _load_topology_skeleton() -> dict[str, Any]:
-    """读厂区骨架。读不到就返回空骨架 —— 拓扑页不该因为配置缺失而 500。"""
-    import yaml
-    import paths
-    path = paths.resolve_config_file('配置/topology.yaml')
-    try:
-        data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
-    except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
-        # 配置文件存成 GBK/含非法字节时 UnicodeDecodeError 既不是 OSError
-        # 也不是 YAMLError，会直接穿出去把拓扑接口打成 500。
-        logger.error('拓扑骨架读取失败（将只按设备配置聚合）: %s — %s', path, exc)
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _device_points(dev_cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """合并四段点位定义（registers/nodes/topics/endpoints）。"""
-    out: list[dict[str, Any]] = []
-    for section in ('registers', 'nodes', 'topics', 'endpoints'):
-        for p in (dev_cfg.get(section) or []):
-            if isinstance(p, dict) and p.get('name'):
-                out.append(p)
-    return out
-
-
-def _pick_key_values(dev_cfg: dict[str, Any], latest: dict[str, Any],
-                     limit: int = _TOPO_KEY_VALUE_LIMIT) -> list[dict[str, Any]]:
-    """挑几个「一眼能看出设备在干什么」的读数。
-
-    优先级：工艺量（温度/压力/流量/速度/电流）> 计数 > 状态位。
-    命令类点位（cmd_start 等线圈）永远不选 —— 它们平时是 0，
-    画在图上等于告诉运维「这台设备没在动」。
-    """
-    #: 越靠前越优先。用名字匹配而不是配置里的顺序，因为配置顺序是地址顺序，
-    #: 往往把「状态」放最后、把「设定值」放最前，不代表重要性。
-    priority = ('temp', 'pressure', 'flow', 'speed', 'current', 'power',
-                'level', 'vibration', 'weight', 'count', 'ratio')
-    skip = ('cmd_', 'status', 'state', 'alarm', 'fault', 'self_test')
-
-    def score(p: dict[str, Any]) -> int:
-        name = str(p.get('name', '')).lower()
-        if any(s in name for s in skip):
-            return 999
-        for i, kw in enumerate(priority):
-            if kw in name:
-                return i
-        return 500
-
-    picked: list[dict[str, Any]] = []
-    for p in sorted(_device_points(dev_cfg), key=score):
-        name = p.get('name')
-        if score(p) >= 999:
-            continue
-        raw = latest.get(name)
-        value = raw.get('value') if isinstance(raw, dict) else raw
-        if value is None:
-            continue
-        picked.append({'name': name, 'value': value, 'unit': p.get('unit', '')})
-        if len(picked) >= limit:
-            break
-    return picked
-
-
-def _status_of(dev_id: str, status_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """把设备状态归一成拓扑图用的四个值。"""
-    st = status_map.get(dev_id) or {}
-    if not st:
-        # 状态缺失（拉取失败/未登记）≠ 离线：采集侧故障时误报离线会让人
-        # 去现场查一台其实好好的设备。
-        return {'state': 'unknown', 'text': '未知'}
-    if st.get('stopped'):
-        return {'state': 'stopped', 'text': '停机'}
-    if not st.get('connected'):
-        return {'state': 'offline', 'text': '离线'}
-    if st.get('status') == 'fault':
-        return {'state': 'fault', 'text': '故障'}
-    return {'state': 'running', 'text': '运行'}
-
-
-def _layout_line(line: dict[str, Any], devices: list[dict[str, Any]],
-                 status_map: dict[str, dict[str, Any]],
-                 latest_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """算一条产线的节点坐标与连线。
-
-    坐标算法（后端算，前端只画）：
-      · 列 = 工序（stage），顺序取自 topology.yaml 的 stages
-      · 行 = 同一工序内的设备，按 role 分层：设备层在上，仪表层中，控制层下
-      · 空工序列会被跳过并重新编号 —— 否则图上会出现一段空白，
-        看起来像「这里应该有设备但没有」
-    """
-    stages = list(line.get('stages') or [])
-
-    # ===== 控制层单独一行 =====
-    #
-    # PLC / DCS / 服务器不属于「工序」。之前把它们和设备画在同一列，
-    # 图上会出现「干燥机 → 西门子S7-1500 → 注塑机」—— 中间那个箭头
-    # 物理上不存在（PLC 不输送物料，它只是控制）。
-    # 现场看板的标准画法是：上面一条工艺流水线，下面一条控制层总线。
-    controllers = [d for d in devices if d.get('role') == 'controller']
-    flow_devices = [d for d in devices if d.get('role') != 'controller']
-
-    by_stage: dict[str, list[dict[str, Any]]] = {s: [] for s in stages}
-    orphan: list[dict[str, Any]] = []
-    for d in flow_devices:
-        st = d.get('stage')
-        if st in by_stage:
-            by_stage[st].append(d)
-        else:
-            orphan.append(d)
-
-    # 没写 stage（或写了个不在骨架里的工序）的设备不能丢 —— 丢了就是
-    # 「设备存在但图上找不到」，比放错位置更难查。挂到最后一列并标记。
-    if orphan and stages:
-        # 拷贝后标记，避免直接污染 live device_manager.devices 配置对象
-        tagged_orphan = []
-        for d in orphan:
-            dc = dict(d)
-            dc['stage_unknown'] = True
-            tagged_orphan.append(dc)
-        by_stage[stages[-1]].extend(tagged_orphan)
-
-    # 去掉空列后重新编号
-    cols: list[tuple[str, list[dict[str, Any]]]] = [
-        (s, by_stage[s]) for s in stages if by_stage[s]
-    ]
-    if not cols and not controllers:
-        return {'id': line.get('id'), 'name': line.get('name'),
-                'width': 0, 'height': 0, 'stages': stages,
-                'nodes': [], 'edges': [], 'empty': True}
-
-    #: 列内排序：equipment 在上，instrument 在下（仪表挂在设备旁边）
-    layer_order = {'equipment': 0, 'instrument': 1}
-    for _stage, group in cols:
-        group.sort(key=lambda d: (layer_order.get(d.get('role', 'equipment'), 0),
-                                  d.get('id', '')))
-
-    max_rows = max((len(g) for _s, g in cols), default=0)
-    flow_width = (_TOPO_PAD * 2 + len(cols) * _TOPO_NODE_W
-                  + max(0, len(cols) - 1) * _TOPO_GAP_X) if cols else 0
-    ctrl_width = (_TOPO_PAD * 2 + len(controllers) * _TOPO_NODE_W
-                  + max(0, len(controllers) - 1) * _TOPO_GAP_X) if controllers else 0
-    width = max(flow_width, ctrl_width, _TOPO_NODE_W + _TOPO_PAD * 2)
-
-    flow_height = ((_TOPO_PAD * 2 + max_rows * _TOPO_NODE_H
-                    + max(0, max_rows - 1) * _TOPO_GAP_Y) if cols else _TOPO_PAD)
-    height = flow_height + ((_TOPO_LAYER_GAP + _TOPO_NODE_H) if controllers else 0)
-
-    nodes: list[dict[str, Any]] = []
-    for ci, (stage_name, group) in enumerate(cols):
-        col_h = len(group) * _TOPO_NODE_H + max(0, len(group) - 1) * _TOPO_GAP_Y
-        y0 = _TOPO_PAD + (flow_height - _TOPO_PAD * 2 - col_h) / 2.0
-        for ri, d in enumerate(group):
-            dev_id = d.get('id')
-            nodes.append({
-                'device_id': dev_id,
-                'name': d.get('name', dev_id),
-                'stage': stage_name,
-                'stage_unknown': bool(d.get('stage_unknown')),
-                'role': d.get('role', 'equipment'),
-                'layer': 'process',
-                'protocol': d.get('protocol', 'modbus_tcp'),
-                'vendor': d.get('vendor', ''),
-                'model': d.get('device_model', ''),
-                'col': ci,
-                'row': ri,
-                'x': _TOPO_PAD + ci * (_TOPO_NODE_W + _TOPO_GAP_X),
-                'y': round(y0 + ri * (_TOPO_NODE_H + _TOPO_GAP_Y), 1),
-                'w': _TOPO_NODE_W,
-                'h': _TOPO_NODE_H,
-                'status': _status_of(dev_id, status_map),
-                'key_values': _pick_key_values(d, latest_map.get(dev_id) or {}),
-            })
-
-    # 控制层：底部一行，按宽度均匀铺开
-    ctrl_y = flow_height + _TOPO_LAYER_GAP
-    ctrl_span = max(0.0, width - _TOPO_PAD * 2 - _TOPO_NODE_W)
-    for i, d in enumerate(sorted(controllers, key=lambda x: x.get('id', ''))):
-        dev_id = d.get('id')
-        if len(controllers) == 1:
-            cx = (width - _TOPO_NODE_W) / 2.0
-        else:
-            cx = _TOPO_PAD + ctrl_span * i / (len(controllers) - 1)
-        nodes.append({
-            'device_id': dev_id,
-            'name': d.get('name', dev_id),
-            'stage': '',
-            'role': 'controller',
-            'layer': 'control',
-            'protocol': d.get('protocol', 'modbus_tcp'),
-            'vendor': d.get('vendor', ''),
-            'model': d.get('device_model', ''),
-            'col': -1,
-            'row': i,
-            'x': round(cx, 1),
-            'y': ctrl_y,
-            'w': _TOPO_NODE_W,
-            'h': _TOPO_NODE_H,
-            'status': _status_of(dev_id, status_map),
-            'key_values': _pick_key_values(d, latest_map.get(dev_id) or {}),
-        })
-
-    # ---- 连线 ----
-    # 只连「相邻工序之间的工艺设备」。控制器和仪表不参与物料流 ——
-    # 把 PLC 连到机械手上，图上会出现一条物理上不存在的箭头。
-    def _flow(devs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [d for d in devs if d.get('role', 'equipment') == 'equipment']
-
-    edges: list[dict[str, Any]] = []
-    # round 352：**`cols` 可能为空**。
-    # 一条只有控制器（PLC/服务器）、没有任何工艺设备的产线也会走到这里
-    # （上面的 `if not cols and not controllers: return empty` 挡不住它，
-    # 因为 controllers 非空），`cols[0][1]` 直接 IndexError → 拓扑接口 500 →
-    # **整张厂区图空白**，而真正的原因只是「这条线没配工艺设备」。
-    # tests/test_topology_layout.py::test_controller_only_line_still_renders 钉住这条。
-    if cols:
-        prev = _flow(cols[0][1])
-        prev_stage = cols[0][0]
-        for stage_name, group in cols[1:]:
-            cur = _flow(group)
-            if prev and cur:
-                if len(cur) == 1:
-                    # 多台汇到一台（如三台注塑机 → 一条总输送线）
-                    pairs = [(u, cur[0]) for u in prev]
-                elif len(prev) == 1:
-                    # 一台分成多台（如一条主线 → 三个工位）
-                    pairs = [(prev[0], dn) for dn in cur]
-                else:
-                    # 一一对应；下游少时多余的接到最后一台
-                    pairs = [(u, cur[min(i, len(cur) - 1)]) for i, u in enumerate(prev)]
-                for up, dn in pairs:
-                    edges.append({
-                        'from': up.get('id'), 'to': dn.get('id'),
-                        'from_stage': prev_stage, 'to_stage': stage_name,
-                    })
-            if cur:
-                prev, prev_stage = cur, stage_name
-
-    return {
-        'id': line.get('id'),
-        'name': line.get('name', line.get('id')),
-        'width': width,
-        'height': height,
-        'stages': [s for s, _g in cols],
-        'nodes': nodes,
-        'edges': edges,
-        'empty': False,
-    }
+# ==================== 拓扑（实现在 _device_topology.py） ====================
 
 
 @devices_bp.route('/devices/topology', methods=['GET'])
@@ -1477,301 +1220,7 @@ def force_device_state(device_id):
 @_require_auth
 def get_device_templates():
     """获取设备模板列表"""
-    templates = [
-        # ==================== 传感器类 ====================
-        {'id': 'temperature_sensor', 'name': '温度传感器', 'description': '常见温度传感器模板', 'protocol': 'modbus_tcp', 'port': 502,
-         'registers': [
-             {'name': 'temperature', 'description': '温度值', 'address': 0, 'length': 1, 'data_type': 'float32', 'scale': 0.1, 'unit': '°C'},
-             {'name': 'humidity', 'description': '湿度值', 'address': 2, 'length': 1, 'data_type': 'float32', 'scale': 0.1, 'unit': '%RH'}
-         ]},
-        {'id': 'pressure_sensor', 'name': '压力传感器', 'description': '管道压力监测传感器', 'protocol': 'modbus_tcp', 'port': 502,
-         'registers': [
-             {'name': 'pressure', 'description': '压力值', 'address': 0, 'length': 1, 'data_type': 'float32', 'scale': 0.01, 'unit': 'MPa'},
-             {'name': 'temperature', 'description': '介质温度', 'address': 2, 'length': 1, 'data_type': 'float32', 'scale': 0.1, 'unit': '°C'}
-         ]},
-        {'id': 'power_meter', 'name': '电力仪表', 'description': '多功能电力监测仪表', 'protocol': 'modbus_tcp', 'port': 502,
-         'registers': [
-             {'name': 'voltage', 'description': '电压', 'address': 0, 'length': 1, 'data_type': 'float32', 'scale': 0.1, 'unit': 'V'},
-             {'name': 'current', 'description': '电流', 'address': 2, 'length': 1, 'data_type': 'float32', 'scale': 0.01, 'unit': 'A'},
-             {'name': 'power', 'description': '有功功率', 'address': 4, 'length': 1, 'data_type': 'float32', 'scale': 0.001, 'unit': 'kW'},
-             {'name': 'energy', 'description': '累计电量', 'address': 6, 'length': 2, 'data_type': 'float64', 'scale': 0.01, 'unit': 'kWh'}
-         ]},
-        {'id': 'flow_meter', 'name': '流量计', 'description': '管道流量监测仪表', 'protocol': 'modbus_tcp', 'port': 502,
-         'registers': [
-             {'name': 'flow_rate', 'description': '瞬时流量', 'address': 0, 'length': 1, 'data_type': 'float32', 'scale': 0.01, 'unit': 'm³/h'},
-             {'name': 'total_flow', 'description': '累计流量', 'address': 2, 'length': 2, 'data_type': 'float64', 'scale': 0.01, 'unit': 'm³'},
-             {'name': 'temperature', 'description': '介质温度', 'address': 4, 'length': 1, 'data_type': 'float32', 'scale': 0.1, 'unit': '°C'}
-         ]},
-        
-        # ==================== PLC控制器类 ====================
-        {'id': 'siemens_s7_1500', 'name': '西门子S7-1500 PLC', 'description': '高端PLC，支持Profinet/OPC UA', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'vendor': '西门子', 'device_model': 'S7-1516-3 PN/DP',
-         'registers': [
-             {'name': 'boiler_temperature', 'description': '锅炉出口温度', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-             {'name': 'boiler_pressure', 'description': '锅炉压力', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'MPa'},
-             {'name': 'steam_flow', 'description': '蒸汽流量', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 't/h'},
-             {'name': 'feed_water_level', 'description': '给水液位', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'mm'},
-             {'name': 'boiler_status', 'description': '锅炉状态 0=停炉/1=运行/2=故障', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''}
-         ]},
-        {'id': 'siemens_s7_1200', 'name': '西门子S7-1200 PLC', 'description': '紧凑型PLC，适用于中小型设备', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'vendor': '西门子', 'device_model': 'S7-1214C DC/DC/DC',
-         'registers': [
-             {'name': 'motor_speed', 'description': '电机转速', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'RPM'},
-             {'name': 'motor_current', 'description': '电机电流', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': 'A'},
-             {'name': 'vibration', 'description': '振动值', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': 'mm/s'},
-             {'name': 'temperature', 'description': '轴承温度', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': '°C'},
-             {'name': 'run_status', 'description': '运行状态', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''}
-         ]},
-        {'id': 'mitsubishi_fx5u', 'name': '三菱FX5U PLC', 'description': '高性能小型PLC，适用于注塑机/包装机', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'vendor': '三菱电机', 'device_model': 'FX5U-64M',
-         'registers': [
-             {'name': 'mold_temperature', 'description': '模具温度', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-             {'name': 'injection_pressure', 'description': '注射压力', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'MPa'},
-             {'name': 'injection_speed', 'description': '注射速度', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'mm/s'},
-             {'name': 'cycle_time', 'description': '成型周期', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 's'},
-             {'name': 'shot_count', 'description': '注射计数', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'}
-         ]},
-        {'id': 'schneider_m340', 'name': '施耐德M340 PLC', 'description': '中型PLC，适用于水处理/化工', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'vendor': '施耐德电气', 'device_model': 'BMX P34 2020',
-         'registers': [
-             {'name': 'inlet_flow', 'description': '进水流量', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'm³/h'},
-             {'name': 'outlet_flow', 'description': '出水流量', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'm³/h'},
-             {'name': 'water_level', 'description': '沉淀池液位', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'm'},
-             {'name': 'ph_value', 'description': '出水pH值', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': ''},
-             {'name': 'turbidity', 'description': '出水浊度', 'address': 8, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'NTU'}
-         ]},
-        {'id': 'omron_nj', 'name': '欧姆龙NJ系列PLC', 'description': '机器自动化控制器，支持EtherCAT', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'vendor': '欧姆龙', 'device_model': 'NJ501-1300',
-         'registers': [
-             {'name': 'position_x', 'description': 'X轴位置', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'mm'},
-             {'name': 'position_y', 'description': 'Y轴位置', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'mm'},
-             {'name': 'speed', 'description': '运行速度', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'mm/s'},
-             {'name': 'torque', 'description': '扭矩', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': 'N·m'},
-             {'name': 'cycle_count', 'description': '循环计数', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'}
-         ]},
-        {'id': 'delta_dvp', 'name': '台达DVP PLC', 'description': '经济型PLC，适用于包装/输送', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'vendor': '台达电子', 'device_model': 'DVP32EH00T3',
-         'registers': [
-             {'name': 'conveyor_speed', 'description': '输送带速度', 'address': 0, 'length': 1, 'data_type': 'uint16', 'scale': 0.1, 'unit': 'm/min'},
-             {'name': 'sealing_temperature', 'description': '封箱温度', 'address': 1, 'length': 1, 'data_type': 'uint16', 'scale': 0.1, 'unit': '°C'},
-             {'name': 'label_count', 'description': '贴标计数', 'address': 2, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'},
-             {'name': 'reject_count', 'description': '剔除计数', 'address': 3, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'},
-             {'name': 'packing_status', 'description': '包装线状态', 'address': 4, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''}
-         ]},
-        {'id': 'inovance_h5u', 'name': '汇川H5U PLC', 'description': '国产高性能PLC，适用于涂装/喷涂', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'vendor': '汇川技术', 'device_model': 'H5U-3232MT',
-         'registers': [
-             {'name': 'spray_pressure', 'description': '喷涂压力', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'MPa'},
-             {'name': 'oven_temperature', 'description': '烘干炉温度', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-             {'name': 'spray_speed', 'description': '喷涂速度', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'm/min'},
-             {'name': 'coating_thickness', 'description': '涂层厚度', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'μm'},
-             {'name': 'painted_count', 'description': '喷涂计数', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'}
-         ]},
-        {'id': 'hollysys_lk', 'name': '和利时LK PLC', 'description': '国产大型PLC，适用于化工/制药', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'vendor': '和利时', 'device_model': 'LK210',
-         'registers': [
-             {'name': 'distill_temperature', 'description': '蒸馏塔顶温度', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-             {'name': 'distill_pressure', 'description': '蒸馏塔压力', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'kPa'},
-             {'name': 'dryer_temperature', 'description': '干燥机温度', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-             {'name': 'reflux_ratio', 'description': '回流比', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': ''},
-             {'name': 'batch_count', 'description': '批次计数', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'}
-         ]},
-        
-        # ==================== 变频器/驱动类 ====================
-        {'id': 'inverter', 'name': '变频器', 'description': 'ABB/西门子等变频器', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'mechanical',
-         'registers': [
-             {'name': 'frequency', 'description': '输出频率', 'address': 0, 'length': 1, 'data_type': 'float32', 'scale': 0.01, 'unit': 'Hz'},
-             {'name': 'current', 'description': '输出电流', 'address': 2, 'length': 1, 'data_type': 'float32', 'scale': 0.01, 'unit': 'A'},
-             {'name': 'voltage', 'description': '输出电压', 'address': 4, 'length': 1, 'data_type': 'float32', 'scale': 0.1, 'unit': 'V'},
-             {'name': 'status', 'description': '运行状态', 'address': 100, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''}
-         ]},
-        
-        # ==================== OPC UA设备 ====================
-        {'id': 'opcua_plc', 'name': 'OPC UA PLC控制器', 'description': '支持OPC UA的PLC（如西门子S7-1500）', 'protocol': 'opcua',
-         'endpoint': 'opc.tcp://192.168.1.50:4840',
-         'nodes': [
-             {'node_id': 'ns=3;s=Temperature', 'name': 'temperature', 'description': '温度值', 'unit': '°C'},
-             {'node_id': 'ns=3;s=Pressure', 'name': 'pressure', 'description': '压力值', 'unit': 'MPa'},
-             {'node_id': 'ns=3;s=MotorSpeed', 'name': 'motor_speed', 'description': '电机转速', 'unit': 'RPM'},
-             {'node_id': 'ns=3;s=RunningStatus', 'name': 'running_status', 'description': '运行状态', 'unit': ''}
-         ]},
-        
-        # ==================== MQTT设备 ====================
-        {'id': 'mqtt_iot_sensor', 'name': 'MQTT IoT传感器', 'description': '无线环境监测节点（MQTT协议）', 'protocol': 'mqtt', 'port': 1883,
-         'topics': [
-             {'topic': 'factory/workshop_a/temperature', 'name': 'temperature', 'unit': '°C', 'json_path': 'value'},
-             {'topic': 'factory/workshop_a/humidity', 'name': 'humidity', 'unit': '%RH', 'json_path': 'value'},
-             {'topic': 'factory/workshop_a/co2', 'name': 'co2', 'unit': 'ppm', 'json_path': 'value'}
-         ]},
-        
-        # ==================== REST设备 ====================
-        {'id': 'rest_gateway', 'name': 'REST智能网关', 'description': '产线数据网关（HTTP接口）', 'protocol': 'rest',
-         'base_url': 'http://192.168.1.250/api',
-         'endpoints': [
-             {'name': 'temperature', 'path': '/sensors/temp', 'method': 'GET', 'json_path': 'data.value', 'unit': '°C'},
-             {'name': 'humidity', 'path': '/sensors/humi', 'method': 'GET', 'json_path': 'data.value', 'unit': '%RH'},
-             {'name': 'production_count', 'path': '/production/count', 'method': 'GET', 'json_path': 'data.total', 'unit': '个'}
-         ]},
-
-        # ==================== 伺服驱动器 ====================
-        {'id': 'mitsubishi_servo', 'name': '三菱伺服驱动器', 'description': '三菱MR-J5/J4系列伺服驱动器（位置/速度/转矩控制）', 'protocol': 'modbus_tcp', 'port': 502,
-         'vendor': '三菱电机', 'device_model': 'MR-J5-20A',
-         'device_category': 'mechanical',
-         'registers': [
-             {'name': 'control_word', 'description': '控制字 (0x0006=使能/0x0007=启动)', 'address': 0, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'status_word', 'description': '状态字 (运行/停止/故障)', 'address': 1, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'operation_mode', 'description': '运行模式 (1=位置/3=速度/4=转矩)', 'address': 2, 'length': 1, 'data_type': 'int16', 'scale': 1, 'unit': ''},
-             {'name': 'position_command', 'description': '位置指令', 'address': 10, 'length': 2, 'data_type': 'int32', 'scale': 1, 'unit': 'pulse'},
-             {'name': 'position_feedback', 'description': '位置反馈', 'address': 12, 'length': 2, 'data_type': 'int32', 'scale': 1, 'unit': 'pulse'},
-             {'name': 'following_error', 'description': '跟随误差', 'address': 14, 'length': 2, 'data_type': 'int32', 'scale': 1, 'unit': 'pulse'},
-             {'name': 'velocity_command', 'description': '速度指令', 'address': 20, 'length': 2, 'data_type': 'int32', 'scale': 0.1, 'unit': 'r/min'},
-             {'name': 'velocity_feedback', 'description': '速度反馈', 'address': 22, 'length': 2, 'data_type': 'int32', 'scale': 0.1, 'unit': 'r/min'},
-             {'name': 'torque_command', 'description': '转矩指令', 'address': 30, 'length': 1, 'data_type': 'int16', 'scale': 0.1, 'unit': '%'},
-             {'name': 'torque_feedback', 'description': '转矩反馈', 'address': 31, 'length': 1, 'data_type': 'int16', 'scale': 0.1, 'unit': '%'},
-             {'name': 'alarm_code', 'description': '报警代码', 'address': 40, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'motor_temperature', 'description': '电机温度', 'address': 50, 'length': 1, 'data_type': 'int16', 'scale': 0.1, 'unit': '°C'},
-         ]},
-
-        # ==================== 变频器（完整版） ====================
-        {'id': 'abb_vfd', 'name': 'ABB变频器', 'description': 'ABB ACS580系列变频器（完整参数集）', 'protocol': 'modbus_tcp', 'port': 502,
-         'vendor': 'ABB', 'device_model': 'ACS580-01',
-         'device_category': 'mechanical',
-         'registers': [
-             # 运行参数
-             {'name': 'output_frequency', 'description': '输出频率', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'Hz'},
-             {'name': 'output_current', 'description': '输出电流', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'A'},
-             {'name': 'output_voltage', 'description': '输出电压', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'V'},
-             {'name': 'output_power', 'description': '输出功率', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'kW'},
-             {'name': 'dc_bus_voltage', 'description': '直流母线电压', 'address': 8, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'V'},
-             {'name': 'motor_temperature', 'description': '电机温度', 'address': 10, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-             {'name': 'heatsink_temperature', 'description': '散热器温度', 'address': 12, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-             # 控制参数
-             {'name': 'frequency_reference', 'description': '频率设定值', 'address': 20, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'Hz'},
-             {'name': 'acceleration_time', 'description': '加速时间', 'address': 22, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 's'},
-             {'name': 'deceleration_time', 'description': '减速时间', 'address': 24, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 's'},
-             {'name': 'run_status', 'description': '运行状态 (0=停止/1=运行/2=故障)', 'address': 30, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'fault_code', 'description': '故障代码', 'address': 31, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             # 能耗数据
-             {'name': 'energy_consumed', 'description': '累计耗电量', 'address': 40, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'kWh'},
-             {'name': 'power_factor', 'description': '功率因数', 'address': 42, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': ''},
-         ]},
-
-        # ==================== 三菱MC协议设备 ====================
-        {'id': 'fx5u_mc', 'name': '三菱FX5U PLC (MC协议)', 'description': '三菱FX5U系列PLC，SLMP/3E帧协议', 'protocol': 'mc', 'port': 5000,
-         'device_category': 'mechanical',
-         'vendor': '三菱电机', 'device_model': 'FX5U-64M',
-         'registers': [
-             {'name': 'temperature', 'description': '模具温度', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-             {'name': 'injection_pressure', 'description': '注射压力', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'MPa'},
-             {'name': 'injection_speed', 'description': '注射速度', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'mm/s'},
-             {'name': 'cycle_time', 'description': '成型周期', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 's'},
-             {'name': 'shot_count', 'description': '注射计数', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'},
-             {'name': 'mold_temperature', 'description': '模具温度2', 'address': 10, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': '°C'},
-         ]},
-
-        # ==================== 欧姆龙FINS协议设备 ====================
-        {'id': 'nj501_fins', 'name': '欧姆龙NJ501 PLC (FINS协议)', 'description': '欧姆龙NJ系列机器自动化控制器', 'protocol': 'fins', 'port': 9600,
-         'device_category': 'mechanical',
-         'vendor': '欧姆龙', 'device_model': 'NJ501-1300',
-         'registers': [
-             {'name': 'position_x', 'description': 'X轴位置', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'mm'},
-             {'name': 'position_y', 'description': 'Y轴位置', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'mm'},
-             {'name': 'speed', 'description': '运行速度', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 1.0, 'unit': 'mm/s'},
-             {'name': 'torque', 'description': '扭矩', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': 'N·m'},
-             {'name': 'cycle_count', 'description': '循环计数', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'},
-         ]},
-
-        # ==================== IO-Link主站 ====================
-        {'id': 'io_link_master', 'name': 'IO-Link主站', 'description': 'Turck TBEN-L系列IO-Link主站（8端口）', 'protocol': 'modbus_tcp', 'port': 502,
-         'vendor': 'Turck', 'device_model': 'TBEN-L4-8IOL',
-         'registers': [
-             {'name': 'port1_pressure', 'description': '端口1-压力传感器', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'MPa'},
-             {'name': 'port2_flow', 'description': '端口2-流量传感器', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': 'L/min'},
-             {'name': 'port3_temperature', 'description': '端口3-温度传感器', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': '°C'},
-             {'name': 'port4_distance', 'description': '端口4-距离传感器', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': 'mm'},
-             {'name': 'device_status', 'description': '设备状态字', 'address': 20, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'port_status', 'description': '端口状态位图', 'address': 21, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-         ]},
-
-        # ==================== 编码器 ====================
-        {'id': 'absolute_encoder', 'name': '绝对值编码器', 'description': '多圈绝对值编码器（SSI/Biss-C接口）', 'protocol': 'modbus_tcp', 'port': 502,
-         'vendor': '海德汉', 'device_model': 'ROQ 437',
-         'registers': [
-             {'name': 'position', 'description': '当前位置（多圈）', 'address': 0, 'length': 2, 'data_type': 'int32', 'scale': 1, 'unit': 'pulse'},
-             {'name': 'position_mm', 'description': '当前位置(mm)', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'mm'},
-             {'name': 'speed', 'description': '转速', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': 'r/min'},
-             {'name': 'turns', 'description': '圈数', 'address': 6, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '圈'},
-             {'name': 'status', 'description': '编码器状态', 'address': 8, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-         ]},
-
-        # ==================== 视觉系统 ====================
-        {'id': 'vision_system', 'name': '机器视觉系统', 'description': '康耐视In-Sight系列视觉传感器', 'protocol': 'modbus_tcp', 'port': 502,
-         'vendor': '康耐视', 'device_model': 'In-Sight 2800',
-         'registers': [
-             {'name': 'result', 'description': '检测结果 (0=NG/1=OK)', 'address': 0, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'score', 'description': '匹配分数', 'address': 1, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': '%'},
-             {'name': 'position_x', 'description': '检测X坐标', 'address': 3, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': 'mm'},
-             {'name': 'position_y', 'description': '检测Y坐标', 'address': 5, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': 'mm'},
-             {'name': 'angle', 'description': '检测角度', 'address': 7, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': '°'},
-             {'name': 'total_count', 'description': '检测总数', 'address': 10, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'},
-             {'name': 'ng_count', 'description': '不良数', 'address': 11, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '个'},
-         ]},
-
-        # ==================== 安全PLC ====================
-        {'id': 'safety_plc', 'name': '安全PLC', 'description': 'Pilz PNOZ multi系列安全控制器', 'protocol': 'modbus_tcp', 'port': 502,
-         'device_category': 'safety',
-         'vendor': 'Pilz', 'device_model': 'PNOZ m B1',
-         'registers': [
-             {'name': 'safety_input_1', 'description': '安全输入1 (急停)', 'address': 0, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'safety_input_2', 'description': '安全输入2 (安全门)', 'address': 1, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'safety_input_3', 'description': '安全输入3 (光栅)', 'address': 2, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'safety_output_1', 'description': '安全输出1 (主接触器)', 'address': 10, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'safety_output_2', 'description': '安全输出2 (液压阀)', 'address': 11, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'diagnostic_code', 'description': '诊断代码', 'address': 20, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'reset_required', 'description': '需要复位 (0=正常/1=需要复位)', 'address': 21, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-         ]},
-
-        # ==================== 条码/RFID读写器 ====================
-        {'id': 'barcode_reader', 'name': '条码/RFID读写器', 'description': '基恩士SR系列条码读取器', 'protocol': 'modbus_tcp', 'port': 502,
-         'vendor': '基恩士', 'device_model': 'SR-2000',
-         'registers': [
-             {'name': 'read_status', 'description': '读取状态 (0=无/1=成功/2=失败)', 'address': 0, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-             {'name': 'barcode_data', 'description': '条码数据(数值部分)', 'address': 1, 'length': 2, 'data_type': 'uint32', 'scale': 1, 'unit': ''},
-             {'name': 'read_count', 'description': '读取成功次数', 'address': 10, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '次'},
-             {'name': 'error_count', 'description': '读取失败次数', 'address': 11, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': '次'},
-             {'name': 'trigger', 'description': '触发读取 (写1触发)', 'address': 20, 'length': 1, 'data_type': 'uint16', 'scale': 1, 'unit': ''},
-         ]},
-
-        # ==================== 电力分析仪（完整版） ====================
-        {'id': 'power_analyzer_full', 'name': '多功能电力分析仪', 'description': 'ABB M4M系列电力分析仪（完整参数）', 'protocol': 'modbus_tcp', 'port': 502,
-         'vendor': 'ABB', 'device_model': 'M4M 30',
-         'registers': [
-             {'name': 'voltage_l1', 'description': 'L1相电压', 'address': 0, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': 'V'},
-             {'name': 'voltage_l2', 'description': 'L2相电压', 'address': 2, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': 'V'},
-             {'name': 'voltage_l3', 'description': 'L3相电压', 'address': 4, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': 'V'},
-             {'name': 'current_l1', 'description': 'L1相电流', 'address': 6, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': 'A'},
-             {'name': 'current_l2', 'description': 'L2相电流', 'address': 8, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': 'A'},
-             {'name': 'current_l3', 'description': 'L3相电流', 'address': 10, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': 'A'},
-             {'name': 'active_power', 'description': '有功功率', 'address': 12, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'kW'},
-             {'name': 'reactive_power', 'description': '无功功率', 'address': 14, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'kvar'},
-             {'name': 'apparent_power', 'description': '视在功率', 'address': 16, 'length': 2, 'data_type': 'float32', 'scale': 0.001, 'unit': 'kVA'},
-             {'name': 'power_factor', 'description': '功率因数', 'address': 18, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': ''},
-             {'name': 'frequency', 'description': '频率', 'address': 20, 'length': 2, 'data_type': 'float32', 'scale': 0.01, 'unit': 'Hz'},
-             {'name': 'thd_voltage', 'description': '电压谐波畸变率', 'address': 22, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': '%'},
-             {'name': 'thd_current', 'description': '电流谐波畸变率', 'address': 24, 'length': 2, 'data_type': 'float32', 'scale': 0.1, 'unit': '%'},
-             {'name': 'energy_active', 'description': '有功电能', 'address': 30, 'length': 2, 'data_type': 'float64', 'scale': 0.01, 'unit': 'kWh'},
-             {'name': 'energy_reactive', 'description': '无功电能', 'address': 34, 'length': 2, 'data_type': 'float64', 'scale': 0.01, 'unit': 'kvarh'},
-         ]},
-    ]
+    templates = list(BUILTIN_DEVICE_TEMPLATES)
 
     # 工厂自定义模板（配置/device_template_library.yaml）合并进来。
     # 模板库整份写坏时回落内置列表，错误只体现在 template_error 上 ——
@@ -1921,6 +1370,12 @@ def _build_device_config(protocol: str, data: dict[str, Any]) -> dict[str, Any]:
             config['port'] = safe_int(data['port'], 'port')
         config['slave_id'] = safe_int(data.get('slave_id', 1), 'slave_id')
         config['baudrate'] = safe_int(data.get('baudrate', 9600), 'baudrate')
+        if 'parity' in data:
+            config['parity'] = data['parity']
+        if 'stopbits' in data and data['stopbits'] is not None:
+            config['stopbits'] = safe_int(data['stopbits'], 'stopbits')
+        if 'bytesize' in data and data['bytesize'] is not None:
+            config['bytesize'] = safe_int(data['bytesize'], 'bytesize')
         config['registers'] = data.get('registers', [])
     elif protocol == 'opcua':
         config['endpoint'] = data['endpoint']
@@ -1977,7 +1432,7 @@ def _update_protocol_fields(protocol: str, device_config: dict[str, Any], data: 
     """更新协议专属字段"""
     _int_keys_map = {
         'modbus_tcp': ('port', 'slave_id'),
-        'modbus_rtu': ('port', 'slave_id'),
+        'modbus_rtu': ('port', 'slave_id', 'baudrate', 'stopbits', 'bytesize'),
         'mqtt': ('port',),
         'rest': ('poll_interval',),
         'mc': ('port', 'network', 'pc'),
@@ -2025,64 +1480,12 @@ def _update_protocol_fields(protocol: str, device_config: dict[str, Any], data: 
 # ==================== 模拟设备预设API ====================
 
 def _create_test_client(config: dict, simulation_mode: bool):
-    """
-    创建测试用设备客户端
-
-    Args:
-        config: 设备配置
-        simulation_mode: 是否模拟模式
-
-    Returns:
-        设备客户端实例，不支持的协议返回None
-    """
-    protocol = config.get('protocol', 'modbus_tcp')
-
-    # 自定义适配器没有"模拟"语义：连接测试必须打真实接口（与工厂一致）
-    if protocol == 'custom':
-        from 采集层.adapter_spec import adapter_transport
-        if adapter_transport(config) == 'plugin':
-            from 采集层.plugin_adapter import PluginAdapterClient
-            return PluginAdapterClient(config)
-        from 采集层.custom_adapter import CustomAdapterClient
-        return CustomAdapterClient(config)
-
-    if simulation_mode:
-        from 采集层.enhanced_simulated_client import (
-            EnhancedSimulatedModbusClient,
-            EnhancedSimulatedOPCUAClient,
-            EnhancedSimulatedMQTTClient,
-            EnhancedSimulatedRESTClient
-        )
-        if protocol in ('modbus_tcp', 'modbus_rtu', 'mc', 'fins'):
-            return EnhancedSimulatedModbusClient(config)
-        elif protocol == 'opcua':
-            return EnhancedSimulatedOPCUAClient(config)
-        elif protocol == 'mqtt':
-            return EnhancedSimulatedMQTTClient(config)
-        elif protocol == 'rest':
-            return EnhancedSimulatedRESTClient(config)
-    else:
-        from 采集层.modbus_client import ModbusClient
-        from 采集层.opcua_client import OPCUAClient
-        from 采集层.mqtt_client import MQTTClient
-        from 采集层.rest_client import RESTDeviceClient
-
-        if protocol in ('modbus_tcp', 'modbus_rtu'):
-            return ModbusClient(config)
-        elif protocol == 'opcua':
-            return OPCUAClient(config)
-        elif protocol == 'mqtt':
-            return MQTTClient(config)
-        elif protocol == 'rest':
-            return RESTDeviceClient(config)
-        elif protocol == 'mc':
-            from 采集层.mc_client import MCClient
-            return MCClient(config)
-        elif protocol == 'fins':
-            from 采集层.fins_client import FINSClient
-            return FINSClient(config)
-
-    return None
+    """创建连接测试用协议客户端（委托 采集层._manager_common.build_protocol_client）。"""
+    return build_protocol_client(
+        config,
+        simulation_mode=simulation_mode,
+        use_enhanced=True,
+    )
 
 
 def _get_simulation_initializer():
