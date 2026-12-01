@@ -57,10 +57,6 @@ CLASS_REASONS = {
         "（默认 90 天），本类不参与。"
     ),
     "ExportConfig": "EXPORT_DIR 由 `paths.py` 决定；FORMATS 由导出接口按需决定。",
-    "AuthConfig": (
-        "_DEV_DEFAULT_ADMIN_PW 是 config.py 内部用于「弱口令检测」的私有常量，"
-        "在类体里自用，不对外。"
-    ),
     "LogConfig": (
         "round 266 起日志参数的真源是 `core.config_manager.load_logging_settings()`"
         "（环境变量 > `配置/system.yaml` 的 logging 段 > 默认值）。"
@@ -78,7 +74,7 @@ KNOWN_UNREAD = {
     # round 270：AlarmConfig / ModbusConfig 里零消费的常量已**删除**
     # （真源分别在 alarms.yaml、devices*.yaml + modbus_client 的退避实现），
     # 只剩空类用于兼容外部 `from config import ...`。
-    "AuthConfig": {"_DEV_DEFAULT_ADMIN_PW"},
+    # 注：AuthConfig._DEV_DEFAULT_ADMIN_PW 已在 用户层/auth.py 真实版强改密逻辑中读取。
     # 这两个是**冻结布局断言的单一真源**（tests/test_frozen_layout_paths.py），
     # 运行期实际用 paths.DB_PATH / paths.EXPORT_DIR（同一个值）。
     "DatabaseConfig": {"DB_PATH"},

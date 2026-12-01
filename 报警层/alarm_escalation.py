@@ -96,7 +96,7 @@ def _validate_rules(rules: Any) -> List[EscalationRule]:
     # 级别越高、超时**不得更短**：乱序配置会让低级别永远轮不到
     # （高级别的 timeout 先到，逐级补跑会直接把它跨过去）。
     ordered = sorted(validated, key=lambda r: r.level)
-    for prev, cur in zip(ordered, ordered[1:]):
+    for prev, cur in zip(ordered, ordered[1:], strict=False):
         if cur.timeout_seconds < prev.timeout_seconds:
             raise ValueError(
                 f'升级超时必须随级别递增：level={cur.level} 的 '

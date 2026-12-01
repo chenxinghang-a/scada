@@ -876,7 +876,8 @@ def main():
         # 先确定实际监听地址（模拟=5000，真实/模拟器=5001），供横幅与 runtime.json 使用
         from config import WebConfig, SecurityConfig
         host = WebConfig.HOST
-        port = _resolve_listen_port(edition, simulation_mode, WebConfig)
+        _default_port = WebConfig.REAL_PORT if not simulation_mode else WebConfig.PORT
+        port = _resolve_listen_port(edition, simulation_mode, WebConfig) or _default_port
 
         # 写入运行时端口文件，供 Electron 发现真实端口（避免 5000/5001 错配）。
         # 格式：{"port": int, "host": str, "pid": int, "mode": "real"|"simulated", "edition": str, "started_at": ISO}

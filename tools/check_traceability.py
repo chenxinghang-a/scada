@@ -24,8 +24,8 @@ REGISTRY = os.path.join(ROOT, '文档', '安全功能追溯.yaml')
 def _load_yaml(path):
     try:
         import yaml
-    except ImportError:
-        raise SystemExit('需要 PyYAML：pip install pyyaml')
+    except ImportError as exc:
+        raise SystemExit('需要 PyYAML：pip install pyyaml') from exc
     with io.open(path, encoding='utf-8') as handle:
         return yaml.safe_load(handle)
 

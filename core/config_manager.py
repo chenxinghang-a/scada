@@ -86,7 +86,7 @@ def restore_env_placeholders(runtime_value: Any, raw_value: Any) -> Any:
     if isinstance(raw_value, list) and isinstance(runtime_value, list) \
             and len(raw_value) == len(runtime_value):
         return [restore_env_placeholders(rt, rw)
-                for rt, rw in zip(runtime_value, raw_value)]
+                for rt, rw in zip(runtime_value, raw_value, strict=True)]
 
     return runtime_value
 
