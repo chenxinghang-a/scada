@@ -253,7 +253,9 @@ def assess_health(payload: Any) -> dict:
         name: (info.get("status") if isinstance(info, dict) else None)
         for name, info in inner.items()
     }
-    result["resolved"] = any(
+    # Round 340 removed detailed `modules`/`checks` from public /api/health/status,
+    # keeping only boolean `checks_resolved`; accept either explicit flag or detail checks.
+    result["resolved"] = (data.get("checks_resolved") is True) or any(
         isinstance(info, dict) and info.get("last_check") for info in inner.values()
     )
 

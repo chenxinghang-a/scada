@@ -6,6 +6,7 @@
 import logging
 
 from core.device_lifecycle import notify_device_removed
+from core.edition import is_simulator_edition
 import threading
 import yaml
 from typing import Any
@@ -74,6 +75,7 @@ class SimulatedDeviceManager(IDeviceManager):
         #: True = 走真实协议线（连 模拟服务端），False = 进程内假客户端
         self.live_protocol = bool(live_protocol)
         self.devices: dict[str, dict[str, Any]] = {}
+        self._raw_devices: list[dict[str, Any]] = []
         #: 最近一次 load_config 失败的原因（None / missing / parse / structure）
         self._load_failed_reason: str | None = None
         self.clients: dict[str, IDeviceClient] = {}
@@ -318,6 +320,9 @@ class SimulatedDeviceManager(IDeviceManager):
 
     def _create_simulated_client(self, config: dict[str, Any]) -> IDeviceClient | None:
         """根据协议类型创建模拟客户端（或 live_protocol 真协议客户端）。"""
+        if is_simulator_edition() and config.get('protocol') == 'custom':
+            logger.error("[模拟版隔离] 模拟版禁止创建外部自定义适配器连接: %s", config.get('id'))
+            return None
         if self.live_protocol:
             return self._create_live_client(config)
         return build_protocol_client(config, simulation_mode=True, use_enhanced=True)
@@ -697,6 +702,13 @@ class SimulatedDeviceManager(IDeviceManager):
 
             if not device_id:
                 logger.error("设备配置缺少id字段")
+                return False
+
+            if is_simulator_edition() and device_config.get('virtual_only') is not True:
+                logger.warning(
+                    "[模拟版隔离] 模拟版不允许添加真实设备 %s（缺少 virtual_only=True）",
+                    device_id,
+                )
                 return False
 
             if protocol not in self.SUPPORTED_PROTOCOLS:

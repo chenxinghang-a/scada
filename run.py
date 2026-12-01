@@ -49,6 +49,7 @@ logger = get_logger(__name__)
 
 # 配置Schema验证
 from core.config_validator import validate_startup_configs
+from core.edition import get_edition, parse_cli_edition, set_runtime_edition
 from core.safe_numeric import try_int
 
 
@@ -183,6 +184,162 @@ def _real_devices_ready() -> bool:
         return False
 
 
+def _resolve_listen_port(edition: str, simulation_mode: bool, web_config) -> int:
+    """根据运行版本与环境变量解析 Web 监听端口。"""
+    if edition == 'simulator':
+        return int(web_config.PORT)
+    if edition == 'real':
+        if os.environ.get('SCADA_REAL_PORT'):
+            return int(web_config.REAL_PORT)
+        if os.environ.get('SCADA_PORT'):
+            return int(web_config.PORT)
+        return int(web_config.REAL_PORT)
+    return int(web_config.REAL_PORT if not simulation_mode else web_config.PORT)
+
+
+def _resolve_startup_mode(argv=None) -> tuple[str, bool, bool, str, str]:
+    """解析启动版本与运行模式，返回 ``(edition, sim_live_mode, simulation_mode, config_path, db_path)``。"""
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    try:
+        cli_edition = parse_cli_edition(args, strict=True)
+    except ValueError as exc:
+        logger.error("无效的启动版本参数: %s", exc)
+        print(f"ERROR: {exc}")
+        sys.exit(1)
+
+    if cli_edition is not None:
+        set_runtime_edition(cli_edition)
+
+    edition = get_edition()
+    logger.info("运行版本 (Edition): %s", edition)
+
+    if edition == 'simulator':
+        if '--real' in args:
+            logger.error("模拟版（Simulator Edition）禁止使用 --real 参数启动真实设备模式")
+            print("ERROR: 模拟版（Simulator Edition）禁止使用 --real 启动真实设备模式")
+            sys.exit(1)
+        sim_live_mode = '--sim-live' in args
+        if '--simulator' in args:
+            logger.warning("模拟版已强制使用内置仿真模式（simulation_mode=True），忽略 --simulator 参数")
+        simulation_mode = True
+        config_path = paths.get_config_path('devices_simulated.yaml')
+        db_path = paths.get_db_path('simulated')
+        if sim_live_mode:
+            logger.info("模拟版-真实协议线模式：起模拟服务端，采集层用真实客户端连接")
+        else:
+            logger.info("模拟版（Simulator Edition）：强制模拟模式（忽略 system.yaml 持久化开关）")
+        return edition, sim_live_mode, simulation_mode, config_path, db_path
+
+    if edition == 'real':
+        sim_live_mode = False
+        if '--simulator' in args or '--sim-live' in args:
+            logger.warning("真实版（Real Edition）禁止进入模拟模式，已忽略模拟启动参数")
+        simulation_mode = False
+        config_path = paths.get_config_path('devices_real.yaml')
+        db_path = paths.get_db_path('real')
+        # 桌面端真实版首次启动时，允许空/缺失 devices_real.yaml cleanly 启动至 0 台设备，
+        # 以便操作员登录改密后在界面添加真实设备（不走裸 CLI --real 的 sys.exit(1) 崩溃路径）。
+        _real_cfg_file = paths.resolve(config_path)
+        if not _real_cfg_file.exists():
+            _real_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            from core.config_io import dump_yaml
+            if not dump_yaml(_real_cfg_file, {'devices': []}):
+                logger.warning("自动创建空真实设备清单失败: %s（将以 0 台设备继续启动）", _real_cfg_file)
+            else:
+                logger.warning(
+                    "真实版首次启动：真实设备清单 %s 不存在，已自动初始化空清单 (devices: [])，"
+                    "请登录后修改初始密码并在设备管理页面添加真实设备",
+                    _real_cfg_file,
+                )
+        else:
+            try:
+                import yaml as _yaml
+                with open(_real_cfg_file, encoding='utf-8') as _f:
+                    _real_cfg = _yaml.safe_load(_f) or {}
+                if isinstance(_real_cfg, dict) and not (_real_cfg.get('devices') or []):
+                    logger.warning(
+                        "真实版以 0 台设备启动：%s 中尚无设备，请登录后在设备管理页面添加真实设备",
+                        _real_cfg_file,
+                    )
+            except Exception as _e:
+                logger.warning("预检查真实设备清单 %s 失败（交由 RealDeviceManager 处理）: %s",
+                               _real_cfg_file, _e)
+        logger.info("真实版（Real Edition）：强制真实设备模式（simulation_mode=False）")
+        return edition, sim_live_mode, simulation_mode, config_path, db_path
+
+    # 标准/开发版（edition == 'standard'）：完整保留既有 CLI 与持久化切换语义
+    sim_live_mode = '--sim-live' in args
+    if sim_live_mode:
+        simulation_mode = True
+        config_path = paths.get_config_path('devices_simulated.yaml')
+        db_path = paths.get_db_path('simulated')
+        logger.info("模拟-真实协议线模式：起模拟服务端，采集层用真实客户端连接")
+    elif '--simulator' in args:
+        simulation_mode = False
+        config_path = paths.get_config_path('devices_modbus_sim.yaml')
+        db_path = paths.get_db_path('simulator')
+        logger.info("模拟器模式：连接外部 Modbus TCP 模拟器（真实协议）")
+    elif '--real' in args:
+        simulation_mode = False
+        config_path = paths.get_config_path('devices_real.yaml')
+        db_path = paths.get_db_path('real')
+        import yaml as _yaml
+        _real_cfg_file = paths.resolve(config_path)
+        _allow_fallback = '--allow-fallback' in args
+        _real_devices = []
+        if _real_cfg_file.exists():
+            try:
+                with open(_real_cfg_file, encoding='utf-8') as _f:
+                    _real_cfg = _yaml.safe_load(_f) or {}
+                _real_devices = _real_cfg.get('devices') or []
+            except Exception as _e:
+                logger.error("解析 %s 失败: %s", config_path, _e)
+                print(f"ERROR: 解析真实设备清单 {config_path} 失败: {_e}")
+                sys.exit(1)
+        else:
+            logger.error("真实设备清单文件不存在: %s", config_path)
+            print(f"ERROR: 真实设备清单 {config_path} 不存在。")
+
+        if not _real_devices:
+            if _allow_fallback:
+                _fallback = paths.get_config_path('devices.yaml')
+                logger.warning(
+                    "!! 生产配置回退已触发 !! devices_real.yaml 为空，"
+                    "因 --allow-fallback 显式回退到 devices.yaml（混合清单，含真实 IP，仅限临时排障）")
+                config_path = _fallback
+            else:
+                logger.error(
+                    "真实设备清单 %s 为空（devices: []），已禁止静默回退到 devices.yaml",
+                    config_path)
+                print(
+                    "ERROR: 真实设备清单为空，请先按 文档/ 的 schema 填写 "
+                    f"{config_path}；\n"
+                    "       如需临时用混合配置（含真实 IP，存在误连风险）请显式加 --allow-fallback")
+                sys.exit(1)
+        logger.info("真实设备模式：使用真实设备配置")
+    else:
+        persisted = _persisted_simulation_mode()
+        if persisted is False and _real_devices_ready():
+            simulation_mode = False
+            config_path = paths.get_config_path('devices_real.yaml')
+            db_path = paths.get_db_path('real')
+            logger.info("按 配置/system.yaml 的 system.simulation_mode=false "
+                        "进入真实设备模式（命令行 --simulator 可强制模拟）")
+        else:
+            if persisted is False:
+                logger.error(
+                    "配置要求真实模式（system.simulation_mode=false），但 "
+                    "devices_real.yaml 缺失或 devices 为空 —— 已退回模拟模式。"
+                    "要真正上生产请填写清单后带 --real 启动。")
+            simulation_mode = True
+            config_path = paths.get_config_path('devices_simulated.yaml')
+            db_path = paths.get_db_path('simulated')
+            logger.info("模拟模式：使用模拟设备配置")
+
+    return edition, sim_live_mode, simulation_mode, config_path, db_path
+
+
 def main():
     """主函数"""
     try:
@@ -198,92 +355,7 @@ def main():
         from 采集层.data_collector import DataCollector
         from 展示层.routes import create_app
 
-        # 判断运行模式
-        #
-        # `--sim-live`：模拟设备跑在**真实协议线**上。
-        #   起一组真服务端（Modbus 从站 / OPC UA Server / REST 网关 / MQTT Broker），
-        #   采集层用真实客户端连 127.0.0.1:<sim_endpoint>。
-        #   和默认模拟的区别：默认是进程内假客户端，**不经协议**，
-        #   所以字节序、寄存器拼接、JSON 路径这些从没被验证过。
-        sim_live_mode = '--sim-live' in sys.argv
-        if sim_live_mode:
-            simulation_mode = True
-            config_path = paths.get_config_path('devices_simulated.yaml')
-            # round 370（BUG-001）：**漏了这一行就启动即崩**。
-            # 第 192 行 `database = Database(db_path)` 用的是这个局部变量，
-            # 其它分支都赋了值、只有 --sim-live 没有 → UnboundLocalError，
-            # 而它偏偏是「跑真协议线」最需要用的模式。
-            db_path = paths.get_db_path('simulated')
-            logger.info("模拟-真实协议线模式：起模拟服务端，采集层用真实客户端连接")
-        elif '--simulator' in sys.argv:
-            simulation_mode = False
-            config_path = paths.get_config_path('devices_modbus_sim.yaml')
-            db_path = paths.get_db_path('simulator')
-            logger.info("模拟器模式：连接外部 Modbus TCP 模拟器（真实协议）")
-        elif '--real' in sys.argv:
-            simulation_mode = False
-            config_path = paths.get_config_path('devices_real.yaml')
-            db_path = paths.get_db_path('real')
-            # 生产配置不得静默回退（审计 P0：生产配置自动回退 = 0）。
-            # devices_real.yaml 为空（devices: []）或文件缺失时，必须明确报错并退出，
-            # 绝不允许悄悄改用混合了真实 IP 的 devices.yaml。
-            # 显式逃生口：--allow-fallback 允许临时回退，但必须在日志中高亮警告。
-            import yaml as _yaml
-            _real_cfg_file = paths.resolve(config_path)
-            _allow_fallback = '--allow-fallback' in sys.argv
-            _real_devices = []
-            if _real_cfg_file.exists():
-                try:
-                    with open(_real_cfg_file, encoding='utf-8') as _f:
-                        _real_cfg = _yaml.safe_load(_f) or {}
-                    _real_devices = _real_cfg.get('devices') or []
-                except Exception as _e:
-                    logger.error("解析 %s 失败: %s", config_path, _e)
-                    print(f"ERROR: 解析真实设备清单 {config_path} 失败: {_e}")
-                    sys.exit(1)
-            else:
-                logger.error("真实设备清单文件不存在: %s", config_path)
-                print(f"ERROR: 真实设备清单 {config_path} 不存在。")
-
-            if not _real_devices:
-                if _allow_fallback:
-                    _fallback = paths.get_config_path('devices.yaml')
-                    logger.warning(
-                        "!! 生产配置回退已触发 !! devices_real.yaml 为空，"
-                        "因 --allow-fallback 显式回退到 devices.yaml（混合清单，含真实 IP，仅限临时排障）")
-                    config_path = _fallback
-                else:
-                    logger.error(
-                        "真实设备清单 %s 为空（devices: []），已禁止静默回退到 devices.yaml",
-                        config_path)
-                    print(
-                        "ERROR: 真实设备清单为空，请先按 文档/ 的 schema 填写 "
-                        f"{config_path}；\n"
-                        "       如需临时用混合配置（含真实 IP，存在误连风险）请显式加 --allow-fallback")
-                    sys.exit(1)
-            logger.info("真实设备模式：使用真实设备配置")
-        else:
-            # round 256：没带模式参数时，尊重上次在界面上切换后持久化的选择。
-            # 注意这里**故意不做硬失败**：`--real` 是显式意图，配置为空就该报错退出；
-            # 而"界面上点过真实模式"属于上次会话的意图，设备清单没准备好时
-            # 宁可响亮地退回模拟（ERROR 日志），也不能让整个服务起不来。
-            persisted = _persisted_simulation_mode()
-            if persisted is False and _real_devices_ready():
-                simulation_mode = False
-                config_path = paths.get_config_path('devices_real.yaml')
-                db_path = paths.get_db_path('real')
-                logger.info("按 配置/system.yaml 的 system.simulation_mode=false "
-                            "进入真实设备模式（命令行 --simulator 可强制模拟）")
-            else:
-                if persisted is False:
-                    logger.error(
-                        "配置要求真实模式（system.simulation_mode=false），但 "
-                        "devices_real.yaml 缺失或 devices 为空 —— 已退回模拟模式。"
-                        "要真正上生产请填写清单后带 --real 启动。")
-                simulation_mode = True
-                config_path = paths.get_config_path('devices_simulated.yaml')
-                db_path = paths.get_db_path('simulated')
-                logger.info("模拟模式：使用模拟设备配置")
+        edition, sim_live_mode, simulation_mode, config_path, db_path = _resolve_startup_mode()
 
         # 初始化数据库
         logger.info("初始化数据库...")
@@ -804,10 +876,10 @@ def main():
         # 先确定实际监听地址（模拟=5000，真实/模拟器=5001），供横幅与 runtime.json 使用
         from config import WebConfig, SecurityConfig
         host = WebConfig.HOST
-        port = WebConfig.REAL_PORT if not simulation_mode else WebConfig.PORT
+        port = _resolve_listen_port(edition, simulation_mode, WebConfig)
 
         # 写入运行时端口文件，供 Electron 发现真实端口（避免 5000/5001 错配）。
-        # 格式：{"port": int, "host": str, "pid": int, "mode": "real"|"simulated", "started_at": ISO}
+        # 格式：{"port": int, "host": str, "pid": int, "mode": "real"|"simulated", "edition": str, "started_at": ISO}
         # 路径：<DATA_DIR>/runtime.json（paths.RUNTIME_JSON_PATH）。
         # ⚠️ 冻结 onedir 布局下 DATA_DIR = <backend_dir>/_internal/data，
         # 所以真实落点是 <backend_dir>/_internal/data/runtime.json。
@@ -820,6 +892,7 @@ def main():
                 'host': host,
                 'pid': os.getpid(),
                 'mode': 'real' if not simulation_mode else 'simulated',
+                'edition': edition,
                 'started_at': datetime.now().isoformat(),
             }
             _runtime_path = paths.RUNTIME_JSON_PATH

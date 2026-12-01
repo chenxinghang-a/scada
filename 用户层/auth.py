@@ -50,7 +50,8 @@ ROLES = {
 
 # JWT配置（从config.py统一读取）
 # run.py已将项目根目录加入sys.path，直接导入即可
-from config import AuthConfig
+from config import AuthConfig, _WEAK_SECRET_VALUES
+from core.edition import is_real_edition, is_simulator_edition
 
 JWT_SECRET = AuthConfig.JWT_SECRET
 JWT_ALGORITHM = AuthConfig.JWT_ALGORITHM
@@ -59,6 +60,19 @@ JWT_REFRESH_DAYS = AuthConfig.JWT_REFRESH_DAYS
 
 # 默认管理员密码（可通过环境变量 SCADA_ADMIN_PASSWORD 覆盖）
 DEFAULT_ADMIN_PASSWORD = AuthConfig.SCADA_ADMIN_PASSWORD
+
+
+def _is_weak_or_default_password(password: str) -> bool:
+    """判定口令是否为默认管理员口令或部署模板常见弱口令。"""
+    if not isinstance(password, str):
+        return False
+    stripped = password.strip()
+    return (
+        stripped.lower() in _WEAK_SECRET_VALUES
+        or password == AuthConfig._DEV_DEFAULT_ADMIN_PW
+        or password == DEFAULT_ADMIN_PASSWORD
+        or password == AuthConfig.SCADA_ADMIN_PASSWORD
+    )
 
 
 class AuthManager:
@@ -162,21 +176,43 @@ class AuthManager:
         """创建默认管理员账户"""
         with self.database.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute('SELECT COUNT(*) FROM users WHERE username = ?', ('admin',))
-            if cursor.fetchone()[0] == 0:
+            cursor.execute(
+                'SELECT must_change_password, password_changed_at, password_hash '
+                'FROM users WHERE username = ?',
+                ('admin',),
+            )
+            existing = cursor.fetchone()
+            if existing is None:
                 password_hash = bcrypt.hashpw(DEFAULT_ADMIN_PASSWORD.encode('utf-8'), bcrypt.gensalt())
                 # round 369（BUG-33）：**显式写本地时间**。
                 # 原来吃 DDL 的 `DEFAULT CURRENT_TIMESTAMP`（UTC），而全库其它时间
                 # 字段都是 `datetime.now()`（本地）—— 同一行里 created_at 与
                 # updated_at/login 差一个时区，按天统计会把凌晨的数据算到前一天。
                 _now = datetime.now()
+                # 模拟版演示账户免首次改密阻塞；真实版和标准版保持 must_change_password = 1
+                must_change = 0 if is_simulator_edition() else 1
                 cursor.execute('''
                     INSERT INTO users (username, password_hash, role, display_name,
                                        must_change_password, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                 ''', ('admin', password_hash.decode('utf-8'), 'admin', '系统管理员',
-                      _now, _now.isoformat(sep=' ')))
+                      must_change, _now, _now.isoformat(sep=' ')))
                 logger.info("已创建默认管理员账户 (密码通过 SCADA_ADMIN_PASSWORD 环境变量配置)")
+            elif (
+                is_real_edition()
+                and not existing['password_changed_at']
+                and not existing['must_change_password']
+            ):
+                stored_hash = existing['password_hash'] or ''
+                if stored_hash and any(
+                    bcrypt.checkpw(pw.encode('utf-8'), str(stored_hash).encode('utf-8'))
+                    for pw in {AuthConfig._DEV_DEFAULT_ADMIN_PW, DEFAULT_ADMIN_PASSWORD}
+                ):
+                    cursor.execute(
+                        'UPDATE users SET must_change_password = 1 WHERE username = ?',
+                        ('admin',),
+                    )
+                    logger.warning("真实版检测到 admin 仍使用默认初始密码，已强制要求修改密码")
 
     def _validate_password_strength(self, password: str) -> tuple[bool, str]:
         """验证密码强度 - 等保2.0要求
@@ -198,6 +234,8 @@ class AuthManager:
             return False, "密码必须包含小写字母"
         if not any(c.isdigit() for c in password):
             return False, "密码必须包含数字"
+        if is_real_edition() and _is_weak_or_default_password(password):
+            return False, "真实版禁止使用默认密码或常见弱口令"
         return True, ""
 
     def register(self, username: str, password: str, role: str = 'viewer',
@@ -336,7 +374,26 @@ class AuthManager:
         logger.info(f"用户登录成功: {username}")
 
         # 检查是否需要强制改密
-        if user.get('must_change_password'):
+        must_change = bool(user.get('must_change_password'))
+        if is_real_edition():
+            pw_weak_or_default = (
+                password == AuthConfig._DEV_DEFAULT_ADMIN_PW
+                or password.strip().lower() in _WEAK_SECRET_VALUES
+                or (not user.get('password_changed_at') and bool(user.get('must_change_password')))
+            )
+            if pw_weak_or_default:
+                must_change = True
+                if not user.get('must_change_password'):
+                    try:
+                        with self.database.get_connection() as conn:
+                            conn.execute(
+                                'UPDATE users SET must_change_password = 1 WHERE username = ?',
+                                (username,),
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("同步真实版强制改密标记失败 user=%s: %s", username, exc)
+
+        if must_change:
             return {
                 'success': True,
                 'status': 'must_change_password',
@@ -459,13 +516,17 @@ class AuthManager:
                         "令牌签发于密码变更之前，已失效: user=%s", user['username'])
                     return None
 
+            must_change = bool(user['must_change_password'])
+            if is_real_edition() and not user['password_changed_at'] and user['must_change_password']:
+                must_change = True
+
             return {
                 'username': user['username'],
                 'role': user['role'],
                 'display_name': user['display_name'],
                 'permissions': ROLES.get(user['role'], {}).get('permissions', []),
                 # 供 jwt_required 判断是否只放行改密接口
-                'must_change_password': bool(user['must_change_password'])
+                'must_change_password': must_change,
             }
 
         except jwt.ExpiredSignatureError:

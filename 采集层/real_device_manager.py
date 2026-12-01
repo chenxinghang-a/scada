@@ -95,6 +95,7 @@ class RealDeviceManager(IDeviceManager):
         self.config_path = config_path or '配置/devices.yaml'
         self.simulation_mode = False  # 真实设备管理器始终为真实模式
         self.devices: dict[str, dict[str, Any]] = {}
+        self._raw_devices: list[dict[str, Any]] = []
         #: 最近一次 load_config 失败的原因（None / missing / parse / structure）
         self._load_failed_reason: str | None = None
         self.clients: dict[str, IDeviceClient] = {}

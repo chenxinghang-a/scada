@@ -18,6 +18,8 @@ from typing import Any, Optional
 
 import yaml
 
+from core.edition import is_simulator_edition
+
 logger = logging.getLogger(__name__)
 
 # 预设配置文件路径
@@ -120,6 +122,8 @@ class SimulationInitializer:
             return {'success': False, 'message': f'预设 {preset_id} 不存在'}
 
         device_config = preset['device_config'].copy()
+        if is_simulator_edition():
+            device_config['virtual_only'] = True
         sim_params = preset.get('simulation_params', {})
 
         # 允许自定义设备ID

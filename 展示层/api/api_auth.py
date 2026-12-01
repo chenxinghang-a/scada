@@ -8,6 +8,7 @@ from functools import wraps
 from flask import Blueprint, jsonify, request
 
 from 用户层.auth import jwt_required, role_required
+from core.edition import get_edition
 from ._common import get_auth_manager, api_error_handler, clamp_limit
 
 logger = logging.getLogger(__name__)
@@ -40,10 +41,14 @@ def login():
     result = auth_manager.login(username, password, ip_address)
 
     if not result or not result.get('success'):
-        return jsonify(result or {'success': False, 'message': '登录失败'}), 401
+        resp_body = dict(result or {'success': False, 'message': '登录失败'})
+        resp_body.setdefault('edition', get_edition())
+        return jsonify(resp_body), 401
 
     # 构建响应并在服务端设置cookie（GB/T 33008: 令牌安全传递）
     from flask import make_response
+    result = dict(result)
+    result['edition'] = get_edition()
     # 首次登录需强制改密：返回403，令牌仍在响应体中供前端调用改密接口
     must_change = result.get('status') == 'must_change_password'
     if must_change:
@@ -142,7 +147,11 @@ def register():
 @api_error_handler
 def verify_token():
     """验证令牌有效性"""
-    return jsonify({'valid': True, 'user': request.current_user})
+    return jsonify({
+        'valid': True,
+        'user': request.current_user,
+        'edition': get_edition(),
+    })
 
 
 @auth_bp.route('/auth/refresh', methods=['POST'])

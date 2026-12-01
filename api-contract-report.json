@@ -1,6 +1,6 @@
 {
   "report_schema_version": "1.0",
-  "generated_at": "2026-11-26T17:43:16+00:00",
+  "generated_at": "2026-12-01T14:33:12+00:00",
   "generated_by": "tests/test_frontend_contract.py",
   "report_location": "api-contract-report.json",
   "report_location_rationale": "仓库根目录 industrial_scada/api-contract-report.json（活产物，每次运行重算；归档证据包时由 tools/collect_evidence.py 按 VERSION 复制到 evidence/<version>/）",
@@ -233,9 +233,9 @@
       "source_path": "/auth/change-password",
       "backend_path": "/api/auth/change-password",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:169",
+      "detail": "精确匹配 api_auth.py:178",
       "source_file": "auth.ts",
-      "source_line": 49
+      "source_line": 52
     },
     {
       "method": "POST",
@@ -243,9 +243,9 @@
       "source_path": "/auth/force-change-password",
       "backend_path": "/api/auth/force-change-password",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:198",
+      "detail": "精确匹配 api_auth.py:207",
       "source_file": "auth.ts",
-      "source_line": 56
+      "source_line": 59
     },
     {
       "method": "POST",
@@ -253,9 +253,9 @@
       "source_path": "/auth/login",
       "backend_path": "/api/auth/login",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:24",
+      "detail": "精确匹配 api_auth.py:25",
       "source_file": "auth.ts",
-      "source_line": 17
+      "source_line": 19
     },
     {
       "method": "POST",
@@ -263,9 +263,9 @@
       "source_path": "/auth/logout",
       "backend_path": "/api/auth/logout",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:62",
+      "detail": "精确匹配 api_auth.py:67",
       "source_file": "auth.ts",
-      "source_line": 30
+      "source_line": 33
     },
     {
       "method": "GET",
@@ -273,9 +273,9 @@
       "source_path": "/auth/logs",
       "backend_path": "/api/auth/logs",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:274",
+      "detail": "精确匹配 api_auth.py:283",
       "source_file": "auth.ts",
-      "source_line": 75
+      "source_line": 78
     },
     {
       "method": "POST",
@@ -283,9 +283,9 @@
       "source_path": "/auth/refresh",
       "backend_path": "/api/auth/refresh",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:148",
+      "detail": "精确匹配 api_auth.py:157",
       "source_file": "auth.ts",
-      "source_line": 38
+      "source_line": 41
     },
     {
       "method": "POST",
@@ -293,9 +293,9 @@
       "source_path": "/api/auth/refresh",
       "backend_path": "/api/auth/refresh",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:148",
+      "detail": "精确匹配 api_auth.py:157",
       "source_file": "request.ts",
-      "source_line": 92
+      "source_line": 93
     },
     {
       "method": "POST",
@@ -303,9 +303,9 @@
       "source_path": "/auth/register",
       "backend_path": "/api/auth/register",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:103",
+      "detail": "精确匹配 api_auth.py:108",
       "source_file": "auth.ts",
-      "source_line": 45
+      "source_line": 48
     },
     {
       "method": "GET",
@@ -313,9 +313,9 @@
       "source_path": "/auth/users",
       "backend_path": "/api/auth/users",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:235",
+      "detail": "精确匹配 api_auth.py:244",
       "source_file": "auth.ts",
-      "source_line": 63
+      "source_line": 66
     },
     {
       "method": "DELETE",
@@ -323,9 +323,9 @@
       "source_path": "/auth/users/:username",
       "backend_path": "/api/auth/users/<username>",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_auth.py:265",
+      "detail": "结构匹配（参数名归一）api_auth.py:274",
       "source_file": "auth.ts",
-      "source_line": 71
+      "source_line": 74
     },
     {
       "method": "PUT",
@@ -333,9 +333,9 @@
       "source_path": "/auth/users/:username",
       "backend_path": "/api/auth/users/<username>",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_auth.py:244",
+      "detail": "结构匹配（参数名归一）api_auth.py:253",
       "source_file": "auth.ts",
-      "source_line": 67
+      "source_line": 70
     },
     {
       "method": "GET",
@@ -343,9 +343,9 @@
       "source_path": "/auth/verify",
       "backend_path": "/api/auth/verify",
       "status": "match",
-      "detail": "精确匹配 api_auth.py:140",
+      "detail": "精确匹配 api_auth.py:145",
       "source_file": "auth.ts",
-      "source_line": 34
+      "source_line": 37
     },
     {
       "method": "GET",
@@ -403,9 +403,9 @@
       "source_path": "/config",
       "backend_path": "/api/config",
       "status": "match",
-      "detail": "精确匹配 api_system.py:232",
+      "detail": "精确匹配 api_system.py:249",
       "source_file": "system.ts",
-      "source_line": 162
+      "source_line": 173
     },
     {
       "method": "PUT",
@@ -413,9 +413,9 @@
       "source_path": "/config",
       "backend_path": "/api/config",
       "status": "match",
-      "detail": "精确匹配 api_system.py:286",
+      "detail": "精确匹配 api_system.py:303",
       "source_file": "system.ts",
-      "source_line": 166
+      "source_line": 177
     },
     {
       "method": "GET",
@@ -615,7 +615,7 @@
       "status": "match",
       "detail": "精确匹配 routes.py:472",
       "source_file": "request.ts",
-      "source_line": 54
+      "source_line": 55
     },
     {
       "method": "GET",
@@ -673,7 +673,7 @@
       "source_path": "/devices",
       "backend_path": "/api/devices",
       "status": "match",
-      "detail": "精确匹配 api_devices.py:59",
+      "detail": "精确匹配 api_devices.py:77",
       "source_file": "devices.ts",
       "source_line": 37
     },
@@ -683,7 +683,7 @@
       "source_path": "/devices",
       "backend_path": "/api/devices",
       "status": "match",
-      "detail": "精确匹配 api_devices.py:354",
+      "detail": "精确匹配 api_devices.py:372",
       "source_file": "devices.ts",
       "source_line": 45
     },
@@ -733,7 +733,7 @@
       "source_path": "/devices/:id",
       "backend_path": "/api/devices/<device_id>",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:691",
+      "detail": "结构匹配（参数名归一）api_devices.py:728",
       "source_file": "devices.ts",
       "source_line": 53
     },
@@ -743,7 +743,7 @@
       "source_path": "/devices/:id",
       "backend_path": "/api/devices/<device_id>",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:312",
+      "detail": "结构匹配（参数名归一）api_devices.py:330",
       "source_file": "devices.ts",
       "source_line": 41
     },
@@ -753,7 +753,7 @@
       "source_path": "/devices/:id",
       "backend_path": "/api/devices/<device_id>",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:481",
+      "detail": "结构匹配（参数名归一）api_devices.py:502",
       "source_file": "devices.ts",
       "source_line": 49
     },
@@ -763,7 +763,7 @@
       "source_path": "/devices/:id/behavior",
       "backend_path": "/api/devices/<device_id>/behavior",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:1067",
+      "detail": "结构匹配（参数名归一）api_devices.py:1110",
       "source_file": "devices.ts",
       "source_line": 113
     },
@@ -773,7 +773,7 @@
       "source_path": "/devices/:id/connect",
       "backend_path": "/api/devices/<device_id>/connect",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:771",
+      "detail": "结构匹配（参数名归一）api_devices.py:808",
       "source_file": "devices.ts",
       "source_line": 61
     },
@@ -783,7 +783,7 @@
       "source_path": "/devices/:id/disconnect",
       "backend_path": "/api/devices/<device_id>/disconnect",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:793",
+      "detail": "结构匹配（参数名归一）api_devices.py:830",
       "source_file": "devices.ts",
       "source_line": 65
     },
@@ -793,7 +793,7 @@
       "source_path": "/devices/:id/force-state",
       "backend_path": "/api/devices/<device_id>/force-state",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:1165",
+      "detail": "结构匹配（参数名归一）api_devices.py:1208",
       "source_file": "devices.ts",
       "source_line": 109
     },
@@ -803,7 +803,7 @@
       "source_path": "/devices/:id/inject-fault",
       "backend_path": "/api/devices/<device_id>/inject-fault",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:1104",
+      "detail": "结构匹配（参数名归一）api_devices.py:1147",
       "source_file": "devices.ts",
       "source_line": 105
     },
@@ -813,7 +813,7 @@
       "source_path": "/devices/:id/start",
       "backend_path": "/api/devices/<device_id>/start",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:855",
+      "detail": "结构匹配（参数名归一）api_devices.py:892",
       "source_file": "devices.ts",
       "source_line": 69
     },
@@ -823,7 +823,7 @@
       "source_path": "/devices/:id/stop",
       "backend_path": "/api/devices/<device_id>/stop",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:813",
+      "detail": "结构匹配（参数名归一）api_devices.py:850",
       "source_file": "devices.ts",
       "source_line": 73
     },
@@ -833,7 +833,7 @@
       "source_path": "/devices/:id/test",
       "backend_path": "/api/devices/<device_id>/test",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:973",
+      "detail": "结构匹配（参数名归一）api_devices.py:1010",
       "source_file": "devices.ts",
       "source_line": 57
     },
@@ -843,7 +843,7 @@
       "source_path": "/devices/presets",
       "backend_path": "/api/devices/presets",
       "status": "match",
-      "detail": "精确匹配 api_devices.py:1500",
+      "detail": "精确匹配 api_devices.py:1543",
       "source_file": "devices.ts",
       "source_line": 85
     },
@@ -853,7 +853,7 @@
       "source_path": "/devices/presets/:presetId",
       "backend_path": "/api/devices/presets/<preset_id>",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_devices.py:1513",
+      "detail": "结构匹配（参数名归一）api_devices.py:1556",
       "source_file": "devices.ts",
       "source_line": 93
     },
@@ -863,7 +863,7 @@
       "source_path": "/devices/presets/add",
       "backend_path": "/api/devices/presets/add",
       "status": "match",
-      "detail": "精确匹配 api_devices.py:1528",
+      "detail": "精确匹配 api_devices.py:1571",
       "source_file": "devices.ts",
       "source_line": 89
     },
@@ -873,7 +873,7 @@
       "source_path": "/devices/presets/add-all",
       "backend_path": "/api/devices/presets/add-all",
       "status": "match",
-      "detail": "精确匹配 api_devices.py:1631",
+      "detail": "精确匹配 api_devices.py:1674",
       "source_file": "devices.ts",
       "source_line": 101
     },
@@ -883,7 +883,7 @@
       "source_path": "/devices/presets/batch-add",
       "backend_path": "/api/devices/presets/batch-add",
       "status": "match",
-      "detail": "精确匹配 api_devices.py:1574",
+      "detail": "精确匹配 api_devices.py:1617",
       "source_file": "devices.ts",
       "source_line": 97
     },
@@ -893,7 +893,7 @@
       "source_path": "/devices/protocols",
       "backend_path": "/api/devices/protocols",
       "status": "match",
-      "detail": "精确匹配 api_devices.py:1050",
+      "detail": "精确匹配 api_devices.py:1093",
       "source_file": "devices.ts",
       "source_line": 77
     },
@@ -903,7 +903,7 @@
       "source_path": "/devices/templates",
       "backend_path": "/api/devices/templates",
       "status": "match",
-      "detail": "精确匹配 api_devices.py:1219",
+      "detail": "精确匹配 api_devices.py:1262",
       "source_file": "devices.ts",
       "source_line": 81
     },
@@ -973,9 +973,9 @@
       "source_path": "/health/available",
       "backend_path": "/api/health/available",
       "status": "match",
-      "detail": "精确匹配 api_health.py:401",
+      "detail": "精确匹配 api_health.py:410",
       "source_file": "system.ts",
-      "source_line": 190
+      "source_line": 201
     },
     {
       "method": "GET",
@@ -983,9 +983,9 @@
       "source_path": "/health/checks",
       "backend_path": "/api/health/checks",
       "status": "match",
-      "detail": "精确匹配 api_health.py:347",
+      "detail": "精确匹配 api_health.py:356",
       "source_file": "system.ts",
-      "source_line": 182
+      "source_line": 193
     },
     {
       "method": "GET",
@@ -993,9 +993,9 @@
       "source_path": "/health/checks/:checkName",
       "backend_path": "/api/health/checks/<check_name>",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_health.py:370",
+      "detail": "结构匹配（参数名归一）api_health.py:379",
       "source_file": "system.ts",
-      "source_line": 186
+      "source_line": 197
     },
     {
       "method": "GET",
@@ -1003,9 +1003,9 @@
       "source_path": "/health/modules",
       "backend_path": "/api/health/modules",
       "status": "match",
-      "detail": "精确匹配 api_health.py:290",
+      "detail": "精确匹配 api_health.py:299",
       "source_file": "system.ts",
-      "source_line": 174
+      "source_line": 185
     },
     {
       "method": "GET",
@@ -1013,9 +1013,9 @@
       "source_path": "/health/modules/:moduleName",
       "backend_path": "/api/health/modules/<module_name>",
       "status": "match",
-      "detail": "结构匹配（参数名归一）api_health.py:316",
+      "detail": "结构匹配（参数名归一）api_health.py:325",
       "source_file": "system.ts",
-      "source_line": 178
+      "source_line": 189
     },
     {
       "method": "GET",
@@ -1023,9 +1023,9 @@
       "source_path": "/health/status",
       "backend_path": "/api/health/status",
       "status": "match",
-      "detail": "精确匹配 api_health.py:107",
+      "detail": "精确匹配 api_health.py:114",
       "source_file": "system.ts",
-      "source_line": 170
+      "source_line": 181
     },
     {
       "method": "GET",
@@ -1033,9 +1033,9 @@
       "source_path": "/health/unavailable",
       "backend_path": "/api/health/unavailable",
       "status": "match",
-      "detail": "精确匹配 api_health.py:421",
+      "detail": "精确匹配 api_health.py:430",
       "source_file": "system.ts",
-      "source_line": 194
+      "source_line": 205
     },
     {
       "method": "GET",
@@ -1323,7 +1323,7 @@
       "source_path": "/system/client-errors",
       "backend_path": "/api/system/client-errors",
       "status": "match",
-      "detail": "精确匹配 api_system.py:403",
+      "detail": "精确匹配 api_system.py:420",
       "source_file": "useErrorLogger.ts",
       "source_line": 55
     },
@@ -1333,9 +1333,9 @@
       "source_path": "/system/database",
       "backend_path": "/api/system/database",
       "status": "match",
-      "detail": "精确匹配 api_system.py:57",
+      "detail": "精确匹配 api_system.py:60",
       "source_file": "system.ts",
-      "source_line": 150
+      "source_line": 156
     },
     {
       "method": "POST",
@@ -1343,9 +1343,9 @@
       "source_path": "/system/ha-force-role",
       "backend_path": "/api/system/ha-force-role",
       "status": "match",
-      "detail": "精确匹配 api_system.py:267",
+      "detail": "精确匹配 api_system.py:284",
       "source_file": "system.ts",
-      "source_line": 202
+      "source_line": 213
     },
     {
       "method": "GET",
@@ -1353,9 +1353,9 @@
       "source_path": "/system/ha-status",
       "backend_path": "/api/system/ha-status",
       "status": "match",
-      "detail": "精确匹配 api_system.py:257",
+      "detail": "精确匹配 api_system.py:274",
       "source_file": "system.ts",
-      "source_line": 198
+      "source_line": 209
     },
     {
       "method": "GET",
@@ -1363,9 +1363,9 @@
       "source_path": "/system/simulation-mode",
       "backend_path": "/api/system/simulation-mode",
       "status": "match",
-      "detail": "精确匹配 api_system.py:66",
+      "detail": "精确匹配 api_system.py:69",
       "source_file": "system.ts",
-      "source_line": 154
+      "source_line": 160
     },
     {
       "method": "POST",
@@ -1373,9 +1373,9 @@
       "source_path": "/system/simulation-mode",
       "backend_path": "/api/system/simulation-mode",
       "status": "match",
-      "detail": "精确匹配 api_system.py:75",
+      "detail": "精确匹配 api_system.py:82",
       "source_file": "system.ts",
-      "source_line": 158
+      "source_line": 169
     },
     {
       "method": "GET",
@@ -1383,9 +1383,9 @@
       "source_path": "/system/status",
       "backend_path": "/api/system/status",
       "status": "match",
-      "detail": "精确匹配 api_system.py:29",
+      "detail": "精确匹配 api_system.py:30",
       "source_file": "system.ts",
-      "source_line": 146
+      "source_line": 152
     }
   ],
   "unused_backend_endpoints": [
@@ -1459,7 +1459,7 @@
       "method": "GET",
       "backend_path": "/api/devices/<device_id>/adapter-config",
       "source_file": "api_devices.py",
-      "source_line": 285
+      "source_line": 303
     },
     {
       "method": "GET",
@@ -1489,25 +1489,25 @@
       "method": "GET",
       "backend_path": "/api/devices/adapters",
       "source_file": "api_devices.py",
-      "source_line": 245
+      "source_line": 263
     },
     {
       "method": "POST",
       "backend_path": "/api/devices/adapters/reload",
       "source_file": "api_devices.py",
-      "source_line": 259
+      "source_line": 277
     },
     {
       "method": "POST",
       "backend_path": "/api/devices/reload",
       "source_file": "api_devices.py",
-      "source_line": 618
+      "source_line": 655
     },
     {
       "method": "GET",
       "backend_path": "/api/devices/topology",
       "source_file": "api_devices.py",
-      "source_line": 76
+      "source_line": 94
     },
     {
       "method": "GET",
@@ -1525,13 +1525,13 @@
       "method": "GET",
       "backend_path": "/api/health/status/detail",
       "source_file": "api_health.py",
-      "source_line": 145
+      "source_line": 154
     },
     {
       "method": "GET",
       "backend_path": "/api/health/tasks/<task_id>",
       "source_file": "api_health.py",
-      "source_line": 441
+      "source_line": 450
     },
     {
       "method": "GET",
@@ -1783,7 +1783,7 @@
       "method": "POST",
       "backend_path": "/api/system/interlocks/reload",
       "source_file": "api_system.py",
-      "source_line": 154
+      "source_line": 171
     }
   ],
   "exclusions": {

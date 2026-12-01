@@ -18,6 +18,7 @@ from ._common import load_yaml_config, save_yaml_config, api_error
 import paths
 from core.version import get_version
 from core.config_io import dump_yaml
+from core.edition import get_edition, is_edition_locked
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,9 @@ def get_system_status():
         'alarms': current_app.alarm_manager.get_alarm_statistics(),
         'uptime_seconds': uptime_seconds,
         'start_time': start_time.isoformat() if start_time else None,
-        'simulation_mode': current_app.device_manager.simulation_mode
+        'simulation_mode': current_app.device_manager.simulation_mode,
+        'edition': get_edition(),
+        'edition_locked': is_edition_locked(),
     })
 
 
@@ -67,8 +70,12 @@ def get_database_stats():
 @jwt_required
 def get_simulation_mode():
     """获取当前模拟/真实模式状态"""
+    locked = is_edition_locked()
     return jsonify({
-        'simulation_mode': current_app.device_manager.simulation_mode
+        'simulation_mode': current_app.device_manager.simulation_mode,
+        'edition': get_edition(),
+        'edition_locked': locked,
+        'can_switch': not locked,
     })
 
 
@@ -99,6 +106,16 @@ def toggle_simulation_mode():
 
     # 运行时热切换
     dm = current_app.device_manager
+    if is_edition_locked() and new_mode != dm.simulation_mode:
+        edition = get_edition()
+        return jsonify({
+            'success': False,
+            'code': 'EDITION_LOCKED',
+            'edition': edition,
+            'persisted': False,
+            'message': f'当前为锁定版本（{edition}），禁止切换运行模式',
+        }), 403
+
     result = dm.switch_simulation_mode(new_mode) or {}
 
     # round 302：**运行时没切换成功，就绝不写盘**。

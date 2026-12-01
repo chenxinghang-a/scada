@@ -10,6 +10,7 @@ from functools import wraps
 from flask import Blueprint, jsonify, request, current_app
 
 from 用户层.auth import jwt_required, role_required
+from core.edition import is_simulator_edition
 from core.safe_numeric import to_int
 from core.device_lifecycle import notify_device_removed
 from core.device_templates import load_custom_templates, merge_templates
@@ -52,6 +53,23 @@ def _serialize_device_config(fn):
         with _DEVICE_CONFIG_LOCK:
             return fn(*args, **kwargs)
     return wrapper
+
+
+_SIMULATOR_NO_REAL_DEVICE_MSG = '模拟版不允许添加真实设备，请使用真实版（SmartSCADA-Real）'
+_SIMULATOR_HW_TARGET_FIELDS = (
+    'host', 'port', 'endpoint', 'base_url', 'broker',
+    'serial_port', 'baudrate', 'slave_id', 'protocol', 'plc_type',
+)
+
+
+def _simulator_forbidden_response(message: str = _SIMULATOR_NO_REAL_DEVICE_MSG):
+    """模拟版禁止真实设备操作的统一 403 响应。"""
+    return jsonify({
+        'success': False,
+        'error': message,
+        'message': message,
+        'code': 'SIMULATOR_NO_REAL_DEVICE',
+    }), 403
 
 
 # ==================== 设备管理API ====================
@@ -356,6 +374,9 @@ def _sanitize_text_field(value, field_label: str, *, max_len: int = 200) -> str:
 @_serialize_device_config
 def add_device():
     """添加新设备（支持所有协议）"""
+    if is_simulator_edition():
+        return _simulator_forbidden_response()
+
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not data:
         return api_error('请提供设备配置（JSON 对象）')
@@ -491,6 +512,14 @@ def update_device(device_id):
     if device_id not in device_manager.devices:
         return api_error(f'设备 {device_id} 不存在', 404)
 
+    if is_simulator_edition():
+        existing_cfg = device_manager.devices[device_id]
+        if any(field in data and data[field] != existing_cfg.get(field)
+               for field in _SIMULATOR_HW_TARGET_FIELDS):
+            return _simulator_forbidden_response(
+                '模拟版不允许修改真实设备连接参数，请使用真实版（SmartSCADA-Real）'
+            )
+
     # round 382：在**副本**上改。原实现拿 devices 里的活对象原地赋值，
     # custom 的 adapter 校验在字段写入之后才跑，一抛错就留下“内存半套新值、
     # 磁盘仍是旧值”；落盘失败也没有回滚。
@@ -572,8 +601,12 @@ def update_device(device_id):
         except Exception as e:      # noqa: BLE001
             logger.warning("设备 %s 配置未持久化，断开旧连接失败: %s", device_id, e)
         # 运行时已经变了，旧状态缓存必须作废。
-        device_manager._status_cache.pop(device_id, None)
-        device_manager._status_cache_time.pop(device_id, None)
+        _sc = getattr(device_manager, '_status_cache', None)
+        if isinstance(_sc, dict):
+            _sc.pop(device_id, None)
+        _sct = getattr(device_manager, '_status_cache_time', None)
+        if isinstance(_sct, dict):
+            _sct.pop(device_id, None)
         return jsonify({
             'success': False,
             'message': (
@@ -585,8 +618,12 @@ def update_device(device_id):
         }), 500
 
     # 名称/协议等字段变了，别让 5 秒状态缓存继续返回旧值。
-    device_manager._status_cache.pop(device_id, None)
-    device_manager._status_cache_time.pop(device_id, None)
+    _sc = getattr(device_manager, '_status_cache', None)
+    if isinstance(_sc, dict):
+        _sc.pop(device_id, None)
+    _sct = getattr(device_manager, '_status_cache_time', None)
+    if isinstance(_sct, dict):
+        _sct.pop(device_id, None)
     # BUG-056：**热更新必须真的"热"**。
     # ① 连接参数变了却继续用旧 client：`DeviceManager.clients` 是缓存，
     #    只有 `disconnect_device()` 会失效它。改完 host/port/protocol 仍是
@@ -983,9 +1020,15 @@ def test_device_connection(device_id):
 
     protocol = device_config.get('protocol', 'modbus_tcp')
 
+    if is_simulator_edition() and protocol == 'custom':
+        return _simulator_forbidden_response(
+            '模拟版不允许发起外部硬件/自定义协议连接测试，请使用真实版（SmartSCADA-Real）'
+        )
+
+    sim_mode = True if is_simulator_edition() else device_manager.simulation_mode
     test_client = None
     try:
-        test_client = _create_test_client(device_config, device_manager.simulation_mode)
+        test_client = _create_test_client(device_config, sim_mode)
         if test_client is None:
             return jsonify({'success': False, 'message': f'不支持的协议: {protocol}'}), 400
 

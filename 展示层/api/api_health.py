@@ -12,6 +12,7 @@ from core.health_checker import HealthChecker, HealthStatus
 from core.module_registry import ModuleRegistry
 from core.service_response import success_response, error_response
 from core.version import get_version
+from core.edition import get_edition
 from 用户层.auth import jwt_required
 
 logger = logging.getLogger(__name__)
@@ -93,9 +94,15 @@ def _compute_health_snapshot() -> dict[str, Any]:
     if device_config['load_failed']:
         global_status = 'unhealthy'
 
+    checks_resolved = any(
+        isinstance(info, dict) and bool(info.get('last_check'))
+        for info in checks.values()
+    )
+
     return {
         'version': get_version(),
         'global_status': global_status,
+        'checks_resolved': checks_resolved,
         'device_config': device_config,
         'modules': modules_status,
         'checks': health_status,
@@ -130,7 +137,9 @@ def get_health_status():
         # 需要明细请用 `GET /status/detail`（带认证）。
         payload = {
             'version': snapshot['version'],
+            'edition': get_edition(),
             'global_status': snapshot['global_status'],
+            'checks_resolved': bool(snapshot.get('checks_resolved')),
         }
         # round 298：**探活接口必须用状态码表达不健康**。
         # 无条件 200 时，磁盘写满 / 数据库探测失败也让 Pod 永远 Ready，
