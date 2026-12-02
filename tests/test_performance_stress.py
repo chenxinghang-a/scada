@@ -215,6 +215,8 @@ class TestDataCollectorPerformance:
             }
             with open(path, 'a', encoding='utf-8') as f:
                 f.write(_json.dumps(payload, default=str, ensure_ascii=False) + '\n')
+                f.flush()
+                os.fsync(f.fileno())
         return time.time() - start
 
     def test_batch_processing_performance(self):

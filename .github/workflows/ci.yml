@@ -73,7 +73,7 @@ jobs:
           repository: chenxinghang-a/scada-app
           ref: main
           path: scada-app
-          sparse-checkout: src/api
+          sparse-checkout: src
           fetch-depth: 1
 
       - uses: actions/setup-python@v7
