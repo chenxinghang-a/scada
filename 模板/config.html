@@ -396,6 +396,43 @@
                 </button>
             </div>
         </div>
+
+        <!-- 运行版本与采集模式 -->
+        <div class="panel" id="edition-mode-panel">
+            <div class="panel__header">
+                <div>
+                    <div class="panel__title"><i class="bi bi-cpu"></i> 运行版本与采集模式</div>
+                    <div class="panel__desc">当前部署版本与模拟/真实设备采集模式控制</div>
+                </div>
+                {% if scada_edition == 'simulator' %}
+                <span class="tag tag--warning" id="cfg-edition-lock-tag"><i class="bi bi-lock-fill"></i> 版本已锁定：模拟版</span>
+                {% elif scada_edition == 'real' %}
+                <span class="tag tag--success" id="cfg-edition-lock-tag"><i class="bi bi-lock-fill"></i> 版本已锁定：真实版</span>
+                {% else %}
+                <span class="tag tag--offline" id="cfg-edition-lock-tag">标准版 · 运行模式可切换</span>
+                {% endif %}
+            </div>
+            <div class="panel__body">
+                <div class="form-check form-switch cfg-switch mb-3">
+                    <input class="form-check-input" type="checkbox" role="switch" id="cfg-simulation-mode"
+                           {% if scada_edition == 'simulator' %}checked{% endif %}
+                           {% if scada_edition_locked %}disabled{% endif %}>
+                    <label class="form-check-label" for="cfg-simulation-mode">模拟采集模式（使用内置仿真数据）</label>
+                    <span class="cfg-switch__state {% if scada_edition == 'simulator' %}is-on{% endif %}"
+                          id="cfg-sim-mode-state" data-switch-state="cfg-simulation-mode">
+                        {% if scada_edition == 'simulator' %}已开启{% else %}已关闭{% endif %}
+                    </span>
+                </div>
+                <div class="cfg-note">
+                    <i class="bi bi-info-circle"></i>
+                    {% if scada_edition_locked %}
+                    <span>模拟版与真实版双包独立部署、互不干扰，运行时禁止热切换。</span>
+                    {% else %}
+                    <span>标准版支持在运行期切换模拟模式与真实设备模式；切换将同步写入 <code>配置/system.yaml</code>。</span>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
     </div>
 
     <!-- ==================== 采集设置 ==================== -->
@@ -1020,12 +1057,15 @@ document.addEventListener('DOMContentLoaded', function() {
     }
     bindConfigDirtyTracking();
     bindSwitchStates();
+    bindSimulationModeToggle();
     loadConfig();
+    loadSimulationMode();
     loadAlarmRules();
     loadSystemStatus();
     loadTariffConfig();
     loadAlarmOutputConfig();
     loadBroadcastConfig();
+    startSystemStatusPolling();
 });
 
 // ==================== 保存状态（未修改 / 未保存 / 已保存）====================
@@ -1472,7 +1512,94 @@ async function saveNotification() {
     }
 }
 
+// ==================== 运行版本与模式控制 ====================
+
+const SCADA_EDITION = window.__SCADA_EDITION__ || {{ scada_edition|tojson }};
+const SCADA_EDITION_LOCKED = Boolean(window.__SCADA_EDITION_LOCKED__ ?? {{ scada_edition_locked|tojson }});
+
+async function loadSimulationMode() {
+    const toggle = document.getElementById('cfg-simulation-mode');
+    if (!toggle) return;
+    try {
+        const resp = await fetch('/api/system/simulation-mode', { headers: getAuthHeaders() });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        toggle.checked = !!data.simulation_mode;
+        toggle.disabled = !!(data.edition_locked || SCADA_EDITION_LOCKED);
+        refreshSwitchStates();
+    } catch (e) {
+        console.warn('加载运行模式失败:', e);
+    }
+}
+
+function bindSimulationModeToggle() {
+    const toggle = document.getElementById('cfg-simulation-mode');
+    if (!toggle || toggle.dataset.simBound) return;
+    toggle.dataset.simBound = '1';
+    toggle.addEventListener('change', async function () {
+        if (SCADA_EDITION_LOCKED) {
+            this.checked = SCADA_EDITION === 'simulator';
+            this.disabled = true;
+            refreshSwitchStates();
+            showAlert('模拟版与真实版双包独立部署、互不干扰，运行时禁止热切换', 'warning');
+            return;
+        }
+        const targetMode = this.checked;
+        this.disabled = true;
+        try {
+            const resp = await fetch('/api/system/simulation-mode', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+                body: JSON.stringify({ simulation_mode: targetMode })
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success) {
+                this.checked = !targetMode;
+                showAlert(data.message || data.error || '切换运行模式失败', 'danger');
+            } else {
+                showAlert(data.message || (targetMode ? '已切换到模拟模式' : '已切换到真实设备模式'), 'success');
+                loadSystemStatus();
+                if (typeof updateSimModeIndicator === 'function') {
+                    updateSimModeIndicator();
+                }
+            }
+        } catch (e) {
+            this.checked = !targetMode;
+            showAlert('切换运行模式失败: ' + e.message, 'danger');
+        } finally {
+            this.disabled = SCADA_EDITION_LOCKED;
+            refreshSwitchStates();
+        }
+    });
+}
+
 // ==================== 系统状态 ====================
+
+let systemStatusTimer = null;
+
+function stopSystemStatusPolling() {
+    if (systemStatusTimer !== null) {
+        clearInterval(systemStatusTimer);
+        systemStatusTimer = null;
+    }
+}
+
+function startSystemStatusPolling() {
+    stopSystemStatusPolling();
+    systemStatusTimer = setInterval(function () {
+        if (!document.hidden) {
+            loadSystemStatus();
+        }
+    }, 10000);
+}
+
+document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) {
+        loadSystemStatus();
+    }
+});
+window.addEventListener('pagehide', stopSystemStatusPolling);
+window.addEventListener('beforeunload', stopSystemStatusPolling);
 
 async function loadSystemStatus() {
     try {
@@ -1514,11 +1641,6 @@ async function loadSystemStatus() {
         console.error('加载系统状态失败:', error);
     }
 }
-
-
-
-// 定时刷新系统状态（每10秒）
-setInterval(loadSystemStatus, 10000);
 
 // ==================== 电价配置 ====================
 

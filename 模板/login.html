@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light dark">
-    <title>登录 - 工业数据采集与监控系统</title>
+    <title>登录 - 工业数据采集与监控系统{% if scada_edition == 'simulator' %}（模拟版）{% elif scada_edition == 'real' %}（真实版）{% endif %}</title>
 
     <!-- 深浅色：跟随系统偏好，驱动设计令牌(data-theme)与 Bootstrap/Tabler(data-bs-theme) -->
     <script>
@@ -93,6 +93,60 @@
             color: var(--text-muted);
             letter-spacing: 0.06em;
             text-transform: uppercase;
+        }
+
+        /* ---------- 版本徽标 ---------- */
+        .edition-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: var(--space-1);
+            margin-top: var(--space-3);
+            padding: 3px var(--space-3);
+            border-radius: var(--radius-pill);
+            font-size: var(--font-xs);
+            font-weight: var(--weight-semibold);
+            letter-spacing: 0.03em;
+        }
+
+        .edition-badge--simulator {
+            background: var(--color-warning-soft);
+            color: var(--color-warning);
+            border: 1px solid var(--color-warning);
+        }
+
+        .edition-badge--real {
+            background: var(--color-success-soft);
+            color: var(--color-success);
+            border: 1px solid var(--color-success);
+        }
+
+        .edition-badge--standard {
+            background: var(--color-brand-soft);
+            color: var(--color-brand);
+            border: 1px solid var(--color-brand);
+        }
+
+        /* ---------- 真实版首次改密提示横幅 ---------- */
+        .security-notice {
+            display: flex;
+            align-items: flex-start;
+            gap: var(--space-2);
+            margin-top: var(--space-5);
+            padding: var(--space-3) var(--space-4);
+            background: var(--color-info-soft);
+            border: 1px solid var(--color-info);
+            border-left: 4px solid var(--color-info);
+            border-radius: var(--radius-md);
+            font-size: var(--font-xs);
+            color: var(--text-primary);
+            line-height: var(--leading-base);
+        }
+
+        .security-notice i {
+            color: var(--color-info);
+            font-size: var(--font-base);
+            flex: none;
+            margin-top: 1px;
         }
 
         /* ---------- 表单区 ---------- */
@@ -278,6 +332,19 @@
                 </div>
                 <h1 class="login-brand__name">工业数据采集与监控系统</h1>
                 <p class="login-brand__subtitle">Industrial SCADA System</p>
+                {% if scada_edition == 'simulator' %}
+                <span class="edition-badge edition-badge--simulator" data-edition="simulator">
+                    <i class="bi bi-cpu"></i> 模拟版 · Simulator
+                </span>
+                {% elif scada_edition == 'real' %}
+                <span class="edition-badge edition-badge--real" data-edition="real">
+                    <i class="bi bi-shield-lock"></i> 真实版 · Real
+                </span>
+                {% else %}
+                <span class="edition-badge edition-badge--standard" data-edition="standard">
+                    <i class="bi bi-layers"></i> 标准版 · Standard
+                </span>
+                {% endif %}
             </div>
 
             <!-- 表单区 -->
@@ -315,24 +382,33 @@
                     </button>
                 </form>
 
+                {% if scada_edition == 'real' %}
+                <div class="security-notice" role="note">
+                    <i class="bi bi-shield-exclamation"></i>
+                    <div>真实生产版：首次登录须立即修改初始密码后方可进入系统</div>
+                </div>
+                {% else %}
                 <div class="default-accounts" onclick="fillDefault('admin','admin123')" title="点击自动填入">
                     <div class="title">
                         <i class="bi bi-info-circle me-1"></i>默认账户（点击填入）
                     </div>
                     <div>管理员: <code>admin</code> / <code>admin123</code></div>
-                    <div class="hint">首次登录请修改默认密码</div>
+                    <div class="hint">{% if scada_edition == 'simulator' %}模拟版演示账户，免首次改密阻塞{% else %}首次登录请修改默认密码{% endif %}</div>
                 </div>
+                {% endif %}
             </div>
 
             <div class="login-footer">
                 <i class="bi bi-shield-check me-1"></i>
-                基于JWT的安全认证 | v2.1
+                基于JWT的安全认证 | v{{ scada_version }}
             </div>
         </div>
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <script>
+        window.__SCADA_EDITION__ = {{ scada_edition|tojson }};
+
         // 检查是否已登录
         const token = localStorage.getItem('auth_token');
         if (token) {
@@ -340,16 +416,31 @@
             fetch('/api/auth/verify', {
                 headers: { 'Authorization': `Bearer ${token}` }
             })
-            .then(r => r.json())
+            .then(r => {
+                if (r.status === 401) return { valid: false };
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                return r.json();
+            })
             .then(data => {
                 if (data.valid) {
                     // 刷新cookie（cookie可能已过期，但localStorage的token还有效）
                     document.cookie = `token=${token}; path=/; SameSite=Lax`;
-                    window.location.href = '/dashboard';
+                    if (data.user && data.user.must_change_password) {
+                        localStorage.setItem('scada_must_change_password', 'true');
+                        if (data.user) {
+                            localStorage.setItem('scada_user', JSON.stringify(data.user));
+                        }
+                        window.location.href = '/force-change-password';
+                    } else {
+                        localStorage.removeItem('scada_must_change_password');
+                        window.location.href = '/dashboard';
+                    }
                 } else {
                     // 服务端明确返回无效，才清token
                     localStorage.removeItem('auth_token');
                     localStorage.removeItem('scada_user');
+                    localStorage.removeItem('scada_refresh_token');
+                    localStorage.removeItem('scada_must_change_password');
                     document.cookie = 'token=; path=/; max-age=0';
                 }
             })
@@ -359,14 +450,15 @@
             });
         }
 
+        let alertTimer = null;
         function showAlert(message) {
             const alertBox = document.getElementById('alertBox');
             const alertMessage = document.getElementById('alertMessage');
             alertMessage.textContent = message;
             alertBox.classList.remove('d-none');
 
-            // 3秒后自动隐藏
-            setTimeout(() => {
+            clearTimeout(alertTimer);
+            alertTimer = setTimeout(() => {
                 alertBox.classList.add('d-none');
             }, 5000);
         }
@@ -397,15 +489,38 @@
                     body: JSON.stringify({ username, password })
                 });
 
-                const data = await response.json();
+                const data = await response.json().catch(() => ({}));
 
-                if (data.success) {
+                if (response.status === 429) {
+                    const retryAfter = Math.max(1, Math.ceil(Number(data.retry_after || response.headers.get('Retry-After') || 60)));
+                    showAlert(`登录过于频繁，请 ${retryAfter} 秒后再试`);
+                    return;
+                }
+
+                if (response.status === 403 && (data.status === 'must_change_password' || data.must_change_password === true)) {
+                    localStorage.setItem('auth_token', data.token || '');
+                    localStorage.setItem('scada_user', JSON.stringify(data.user || { username }));
+                    if (data.refresh_token) {
+                        localStorage.setItem('scada_refresh_token', data.refresh_token);
+                    }
+                    localStorage.setItem('scada_must_change_password', 'true');
+                    if (data.token) {
+                        document.cookie = `token=${data.token}; path=/; SameSite=Lax`;
+                    }
+                    window.location.href = '/force-change-password';
+                    return;
+                }
+
+                if (response.ok && data.success) {
                     // 保存token和用户信息
                     localStorage.setItem('auth_token', data.token);
                     localStorage.setItem('scada_user', JSON.stringify(data.user));
+                    localStorage.removeItem('scada_must_change_password');
 
-                    if (rememberMe) {
+                    if (rememberMe && data.refresh_token) {
                         localStorage.setItem('scada_refresh_token', data.refresh_token);
+                    } else {
+                        localStorage.removeItem('scada_refresh_token');
                     }
 
                     // 设置cookie供服务端页面认证使用
@@ -414,7 +529,7 @@
                     // 跳转到仪表盘
                     window.location.href = '/dashboard';
                 } else {
-                    showAlert(data.message || '登录失败');
+                    showAlert(data.message || data.error || '登录失败');
                     document.getElementById('password').select();
                 }
             } catch (error) {
@@ -433,11 +548,13 @@
             }
         });
 
-        // 点击默认账户自动填入
+        {% if scada_edition != 'real' %}
+        // 点击默认账户自动填入（仅模拟版/标准版提供）
         function fillDefault(username, password) {
             document.getElementById('username').value = username;
             document.getElementById('password').value = password;
         }
+        {% endif %}
     </script>
 </body>
 </html>

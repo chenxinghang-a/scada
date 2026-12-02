@@ -8,6 +8,43 @@ function escapeHtml(str) {
     return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+/**
+ * 统一处理后端返回的首次登录强制改密拦截 (403 MUST_CHANGE_PASSWORD)
+ */
+function handleMustChangePasswordResponse(response, data) {
+    if (!response || response.status !== 403) return false;
+    const isMustChange = !!(data && (data.code === 'MUST_CHANGE_PASSWORD' || data.must_change_password === true));
+    if (!isMustChange) return false;
+
+    try { localStorage.setItem('scada_must_change_password', 'true'); } catch (e) {}
+    const path = window.location.pathname;
+    if (path !== '/force-change-password' && path !== '/login') {
+        window.location.href = '/force-change-password';
+    }
+    return true;
+}
+
+// 非侵入式全局 fetch 监听：任意 /api/* 请求命中 403 MUST_CHANGE_PASSWORD 时自动跳转强制改密页
+(function installMustChangeFetchGuard() {
+    if (typeof window.fetch !== 'function' || window.__scadaFetchGuardInstalled) return;
+    window.__scadaFetchGuardInstalled = true;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+        const promise = origFetch(input, init);
+        const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        if (urlStr && urlStr.indexOf('/api/') !== -1) {
+            promise.then(resp => {
+                if (resp && resp.status === 403) {
+                    resp.clone().json().then(data => {
+                        handleMustChangePasswordResponse(resp, data);
+                    }).catch(() => {});
+                }
+            }).catch(() => {});
+        }
+        return promise;
+    };
+})();
+
 // 全局变量
 const API_BASE = '/api';
 let socket = null;
@@ -681,6 +718,15 @@ async function apiRequest(url, options = {}) {
         return null;
     }
 
+    if (response.status === 403) {
+        try {
+            const errData = await response.clone().json();
+            if (handleMustChangePasswordResponse(response, errData)) {
+                return null;
+            }
+        } catch (e) {}
+    }
+
     if (response.status === 503) {
         console.warn(`Service unavailable (503) for ${url}`);
         return null;
@@ -744,6 +790,7 @@ window.logout = async function logout() {
         try { localStorage.removeItem('auth_token'); } catch (e) { /* 隐私模式 */ }
         try { localStorage.removeItem('scada_user'); } catch (e) { /* 隐私模式 */ }
         try { localStorage.removeItem('scada_refresh_token'); } catch (e) { /* 隐私模式 */ }
+        try { localStorage.removeItem('scada_must_change_password'); } catch (e) { /* 隐私模式 */ }
         try { sessionStorage.clear(); } catch (e) { /* 隐私模式 */ }
         document.cookie = 'token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict';
         if (!window.location.pathname.includes('/login')) {

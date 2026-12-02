@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light dark">
-    <title>{% block title %}工业数据采集与监控系统{% endblock %}</title>
+    <title>{% block title %}工业数据采集与监控系统{% endblock %}{% if scada_edition == 'simulator' %} [模拟版]{% elif scada_edition == 'real' %} [真实版]{% endif %}</title>
 
     <!-- 深浅色：跟随系统偏好，同时驱动设计令牌(data-theme)与 Tabler(data-bs-theme) -->
     <script>
@@ -48,12 +48,17 @@
     
     {% block extra_css %}{% endblock %}
 </head>
-<body>
+<body data-edition="{{ scada_edition }}">
     <!-- 导航栏（颜色/字号全部来自 design-tokens.css，深浅色随 data-bs-theme 自动切换） -->
-    <nav class="navbar navbar-expand-lg app-navbar">
+    <nav class="navbar navbar-expand-lg app-navbar app-navbar--{{ scada_edition }}">
         <div class="container-fluid">
-            <a class="navbar-brand" href="/">
-                <i class="bi bi-gear-fill"></i> 工业SCADA系统
+            <a class="navbar-brand d-inline-flex align-items-center gap-2" href="/">
+                <span><i class="bi bi-gear-fill"></i> 工业SCADA系统</span>
+                {% if scada_edition == 'simulator' %}
+                <span class="tag tag--warning nav-edition-badge" title="模拟演示版：仅使用内置仿真设备">模拟版</span>
+                {% elif scada_edition == 'real' %}
+                <span class="tag tag--success nav-edition-badge" title="真实生产版：直连现场工业设备">真实版</span>
+                {% endif %}
             </a>
             
             <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
@@ -193,7 +198,7 @@
     <!-- 页脚 -->
     <footer class="footer mt-auto py-3 app-footer">
         <div class="container text-center">
-            <span class="app-footer__text">工业数据采集与监控系统 v2.1 | 基于Python开发</span>
+            <span class="app-footer__text">工业数据采集与监控系统 v{{ scada_version }} | 基于Python开发</span>
         </div>
     </footer>
 
@@ -209,6 +214,13 @@
             integrity="sha384-T6OMbt8r+r3HjTdJpzzDPsHmC7p02uL6hmbQmp5rQoWbj0J+4FB6oeibwL8fGZIo"
             crossorigin="anonymous"></script>
     
+    <!-- 全局版本标识 -->
+    <script>
+        window.__SCADA_EDITION__ = {{ scada_edition|tojson }};
+        window.__SCADA_EDITION_LOCKED__ = {{ scada_edition_locked|tojson }};
+        window.__SCADA_VERSION__ = {{ scada_version|tojson }};
+    </script>
+
     <!-- 自定义JS -->
     <script src="{{ url_for('static', filename='js/main.js') }}"></script>
     
@@ -226,8 +238,15 @@
             fetch('/api/auth/verify', {
                 headers: { 'Authorization': `Bearer ${token}` }
             })
-            .then(r => {
+            .then(async r => {
                 if (r.status === 401) return { valid: false };
+                if (r.status === 403) {
+                    const errBody = await r.json().catch(() => ({}));
+                    if (errBody.code === 'MUST_CHANGE_PASSWORD' || errBody.must_change_password) {
+                        return { valid: true, user: { must_change_password: true } };
+                    }
+                    throw new Error('HTTP 403');
+                }
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 return r.json();
             })
@@ -236,9 +255,19 @@
                     localStorage.removeItem('auth_token');
                     localStorage.removeItem('scada_user');
                     localStorage.removeItem('scada_refresh_token');
+                    localStorage.removeItem('scada_must_change_password');
                     document.cookie = 'token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict';
                     window.location.href = '/login';
+                    return;
                 }
+                if (data.user && data.user.must_change_password) {
+                    localStorage.setItem('scada_must_change_password', 'true');
+                    if (window.location.pathname !== '/force-change-password') {
+                        window.location.href = '/force-change-password';
+                    }
+                    return;
+                }
+                localStorage.removeItem('scada_must_change_password');
             })
             .catch(() => {});
             
@@ -278,6 +307,7 @@
             localStorage.removeItem('auth_token');
             localStorage.removeItem('scada_user');
             localStorage.removeItem('scada_refresh_token');
+            localStorage.removeItem('scada_must_change_password');
             // 清除cookie（服务端页面认证用）
             document.cookie = 'token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict';
             window.location.href = '/login';
@@ -287,9 +317,10 @@
         function changePassword() {
             const oldPwd = prompt('请输入旧密码:');
             if (!oldPwd) return;
-            const newPwd = prompt('请输入新密码(至少6位):');
-            if (!newPwd || newPwd.length < 6) {
-                alert('密码长度至少6位');
+            const newPwd = prompt('请输入新密码(至少8位，且包含大小写字母和数字):');
+            if (!newPwd) return;
+            if (newPwd.length < 8 || !/[A-Z]/.test(newPwd) || !/[a-z]/.test(newPwd) || !/[0-9]/.test(newPwd)) {
+                alert('新密码需至少8位，且包含大写字母、小写字母和数字');
                 return;
             }
             
@@ -301,12 +332,20 @@
                 },
                 body: JSON.stringify({ old_password: oldPwd, new_password: newPwd })
             })
-            .then(r => r.json())
-            .then(data => {
-                alert(data.message);
-                if (data.success) {
+            .then(async r => {
+                const data = await r.json().catch(() => ({}));
+                return { ok: r.ok, data };
+            })
+            .then(({ ok, data }) => {
+                if (ok && data.success) {
+                    alert(data.message || '密码修改成功，请重新登录');
                     logout();
+                } else {
+                    alert(data.message || data.error || '密码修改失败');
                 }
+            })
+            .catch(() => {
+                alert('网络错误，密码修改失败');
             });
         }
         

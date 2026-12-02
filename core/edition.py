@@ -118,13 +118,17 @@ def set_runtime_edition(edition: str | None) -> str | None:
 
 def _marker_candidates() -> tuple[Path, ...]:
     """返回打包/部署版内置 EDITION 标记文件的候选路径（去重保序）。"""
-    raw = (
+    raw_list: list[Path] = [Path(__file__).resolve().parent.parent / 'EDITION']
+    meipass = getattr(sys, '_MEIPASS', None)
+    if meipass:
+        raw_list.append(Path(meipass) / 'EDITION')
+    raw_list.extend([
         paths.BASE_DIR / 'EDITION',
         paths.PROJECT_ROOT / '_internal' / 'EDITION',
         paths.PROJECT_ROOT / 'EDITION',
-    )
+    ])
     seen: list[Path] = []
-    for candidate in raw:
+    for candidate in raw_list:
         if candidate not in seen:
             seen.append(candidate)
     return tuple(seen)

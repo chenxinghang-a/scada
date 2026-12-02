@@ -528,14 +528,26 @@
             fetch(`${API_BASE}/auth/verify`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             })
-            .then(r => {
+            .then(async r => {
                 if (r.status === 401) return { valid: false };
+                if (r.status === 403) {
+                    const errBody = await r.json().catch(() => ({}));
+                    if (errBody.code === 'MUST_CHANGE_PASSWORD' || errBody.must_change_password) {
+                        return { valid: true, user: { must_change_password: true } };
+                    }
+                    throw new Error('HTTP 403');
+                }
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 return r.json();
             })
             .then(data => {
                 if (!data.valid) {
                     logout();
+                    return;
+                }
+                if (data.user && data.user.must_change_password) {
+                    localStorage.setItem('scada_must_change_password', 'true');
+                    window.location.href = '/force-change-password';
                 }
             })
             .catch(() => {});
@@ -549,6 +561,12 @@
                 });
 
                 if (response.status === 403) {
+                    const errData = await response.json().catch(() => ({}));
+                    if (errData.code === 'MUST_CHANGE_PASSWORD' || errData.must_change_password) {
+                        localStorage.setItem('scada_must_change_password', 'true');
+                        window.location.href = '/force-change-password';
+                        return;
+                    }
                     alert('需要管理员权限');
                     window.location.href = '/dashboard';
                     return;

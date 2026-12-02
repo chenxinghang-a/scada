@@ -22,6 +22,8 @@ from core.rate_limiter import create_limiter
 from core.circuit_breaker import circuit_breaker_manager
 from core.dynamic_rate_limiter import dynamic_rate_limiter
 from core.degradation_manager import degradation_manager
+from core.edition import get_edition, is_edition_locked
+from core.version import get_version
 from 用户层.auth import AuthManager
 from config import AuthConfig
 
@@ -325,6 +327,15 @@ def create_app(database, device_manager, alarm_manager, data_collector,
         response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
         return response
 
+    @app.context_processor
+    def inject_edition_context():
+        """注入版本标识、锁定状态与系统版本号到全部 Jinja2 模板。"""
+        return {
+            'scada_edition': get_edition(),
+            'scada_edition_locked': is_edition_locked(),
+            'scada_version': get_version(),
+        }
+
     # 页面级认证 - 等保2.0 (GB/T 22239)
     # 所有页面路由检查JWT，API路由已有自己的jwt_required装饰器
     @app.before_request
@@ -332,8 +343,8 @@ def create_app(database, device_manager, alarm_manager, data_collector,
         """页面级JWT认证 - 等保2.0要求"""
         path = request.path
 
-        # 跳过API路由（已有自己的认证）、静态资源、登录页
-        if path.startswith('/api/') or path.startswith('/static/') or path == '/login':
+        # 跳过API路由（已有自己的认证）、静态资源、登录页及强制改密页
+        if path.startswith(('/api/', '/static/')) or path in ('/login', '/force-change-password'):
             return None
 
         # round 306：**/metrics 必须能被 Prometheus 抓到**。
@@ -381,6 +392,10 @@ def create_app(database, device_manager, alarm_manager, data_collector,
             if not payload:
                 return redirect('/login')
             g.current_user = payload
+
+            # 首次登录未改密前禁止访问业务页面，强制跳转改密页
+            if payload.get('must_change_password') and path != '/force-change-password':
+                return redirect('/force-change-password')
 
             # BUG-063：页面路由也必须做**角色**校验。API 侧有 `role_required`，
             # 页面此前只验证 token 有效 —— viewer（只读）可以直接打开
@@ -441,6 +456,11 @@ def create_app(database, device_manager, alarm_manager, data_collector,
     def login_page():
         """登录页面"""
         return render_template('login.html')
+
+    @app.route('/force-change-password')
+    def force_change_password_page():
+        """首次登录强制修改密码页面"""
+        return render_template('force_change_password.html')
 
     @app.route('/users')
     def users_page():

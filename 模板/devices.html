@@ -180,6 +180,42 @@
 
 /* ---------- 浮动提示 ---------- */
 .alert-floating { box-shadow: var(--shadow-lg); font-size: var(--font-sm); }
+
+/* ---------- 模拟版隔离提示横幅 ---------- */
+.edition-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    margin-bottom: var(--space-4);
+    border-radius: var(--radius-md);
+    font-size: var(--font-sm);
+    line-height: var(--leading-base);
+    color: var(--text-primary);
+}
+.edition-banner--simulator {
+    background: var(--color-warning-soft);
+    border: 1px solid var(--color-warning);
+    border-left: 4px solid var(--color-warning);
+}
+.edition-banner--simulator i {
+    color: var(--color-warning);
+    font-size: var(--font-lg);
+    flex: none;
+    margin-top: 2px;
+}
+.hw-lock-notice {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    margin-bottom: var(--space-3);
+    background: var(--color-warning-soft);
+    border: 1px solid var(--color-warning);
+    border-radius: var(--radius-md);
+    font-size: var(--font-xs);
+    color: var(--text-primary);
+}
 </style>
 {% endblock %}
 
@@ -194,22 +230,37 @@
         <p class="page-head__desc">添加、编辑和监控工业设备（支持 Modbus / OPC UA / MQTT / REST）</p>
     </div>
     <div class="page-actions">
-        <button class="btn btn-success" onclick="showPresetsPanel()">
-            <i class="bi bi-grid-3x3-gap me-1"></i>预设设备
+        <button class="btn btn-success" id="btn-presets-panel" onclick="showPresetsPanel()">
+            <i class="bi bi-grid-3x3-gap me-1"></i>{% if scada_edition == 'simulator' %}预设仿真设备{% else %}预设设备{% endif %}
         </button>
-        <button class="btn btn-primary" onclick="showAddDeviceModal()">
+        {% if scada_edition == 'simulator' %}
+        <button class="btn btn-primary" id="btn-add-device" disabled
+                title="模拟版不允许添加真实硬件设备，请安装真实版（SCADA-Real）"
+                onclick="showAddDeviceModal()">
             <i class="bi bi-plus-circle me-1"></i>自定义添加
         </button>
+        {% else %}
+        <button class="btn btn-primary" id="btn-add-device" onclick="showAddDeviceModal()">
+            <i class="bi bi-plus-circle me-1"></i>自定义添加
+        </button>
+        {% endif %}
         <button class="btn btn-outline-secondary" onclick="loadDevices()">
             <i class="bi bi-arrow-clockwise me-1"></i>刷新
         </button>
     </div>
 </div>
 
+{% if scada_edition == 'simulator' %}
+<div class="edition-banner edition-banner--simulator" role="note" id="simulator-device-guard-banner">
+    <i class="bi bi-shield-exclamation"></i>
+    <div>当前为【模拟版】—— 仅使用内置仿真设备运行，不允许添加或连接真实硬件设备。如需接入真实设备请安装真实版（SCADA-Real）。</div>
+</div>
+{% endif %}
+
 <!-- 预设设备面板（默认隐藏） -->
 <div class="panel mb-4" id="presets-panel" style="display:none;">
     <div class="panel__header">
-        <span><i class="bi bi-grid-3x3-gap me-2"></i>模拟设备预设 — 一键添加</span>
+        <span><i class="bi bi-grid-3x3-gap me-2"></i>模拟设备预设 — 一键添加{% if scada_edition == 'simulator' %} <span class="tag tag--info ms-2">仅创建内置仿真设备</span>{% endif %}</span>
         <div class="page-actions">
             <button class="btn btn-sm btn-success" onclick="addAllPresets()">
                 <i class="bi bi-lightning me-1"></i>一键全部添加
@@ -276,6 +327,10 @@
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
+                <div class="hw-lock-notice d-none" id="simulator-hw-lock-notice">
+                    <i class="bi bi-lock-fill"></i>
+                    <span>模拟版运行中：硬件连接参数（协议 / 地址 / 端口 / 波特率 / 从站 / Endpoint / Base URL）已锁定，仅可编辑非连接属性。</span>
+                </div>
                 <form id="deviceForm">
                     <input type="hidden" id="device-id-old" value="">
                     
@@ -629,7 +684,9 @@
                 </form>
             </div>
             <div class="modal-footer">
-                <button type="button" class="btn btn-outline-info" onclick="showTemplatesModal()">
+                <button type="button" class="btn btn-outline-info" id="btn-use-template"
+                        {% if scada_edition == 'simulator' %}disabled title="模拟版不允许通过真实PLC模板创建或覆盖连接参数"{% endif %}
+                        onclick="showTemplatesModal()">
                     <i class="bi bi-file-earmark-code me-1"></i>使用模板
                 </button>
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
@@ -694,6 +751,54 @@ function escapeHtml(str) {
     return String(str).replace(/[&<>"']/g, c => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     }[c]));
+}
+
+// 版本标识（来自服务端上下文）
+const SCADA_EDITION = window.__SCADA_EDITION__ || {{ scada_edition|tojson }};
+const IS_SIMULATOR_EDITION = SCADA_EDITION === 'simulator';
+const SIMULATOR_NO_REAL_MSG = '模拟版不允许添加或连接真实硬件设备，请安装真实版（SCADA-Real）';
+
+const SIMULATOR_LOCKED_FIELD_IDS = [
+    'device-protocol',
+    'device-host',
+    'device-port',
+    'device-slave-id',
+    'device-baudrate',
+    'opcua-endpoint',
+    'opcua-security-mode',
+    'opcua-auth-type',
+    'opcua-username',
+    'opcua-password',
+    'mqtt-host',
+    'mqtt-port',
+    'mqtt-username',
+    'mqtt-password',
+    'rest-base-url',
+    'rest-poll-interval',
+    'rest-auth-type',
+    'rest-auth-token',
+    'rest-auth-username',
+    'rest-auth-password',
+    'custom-plugin-select',
+    'custom-adapter-json'
+];
+
+function setHardwareFieldsLocked(locked) {
+    SIMULATOR_LOCKED_FIELD_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.disabled = !!locked;
+            if (locked) {
+                el.title = '模拟版运行中，禁止修改硬件连接参数';
+            } else {
+                el.removeAttribute('title');
+            }
+        }
+    });
+    const notice = document.getElementById('simulator-hw-lock-notice');
+    if (notice) {
+        notice.classList.toggle('d-none', !locked);
+    }
 }
 
 // 设备列表缓存
@@ -1064,6 +1169,10 @@ function resetAllProtocolFields() {
 }
 
 function showAddDeviceModal() {
+    if (IS_SIMULATOR_EDITION) {
+        return showToast(SIMULATOR_NO_REAL_MSG, 'warning');
+    }
+    setHardwareFieldsLocked(false);
     document.getElementById('deviceModalTitle').textContent = '添加设备';
     document.getElementById('device-id-old').value = '';
     document.getElementById('deviceForm').reset();
@@ -1097,6 +1206,7 @@ async function editDevice(deviceId) {
     const device = devicesList.find(d => d.device_id === deviceId);
     if (!device) return;
 
+    setHardwareFieldsLocked(IS_SIMULATOR_EDITION);
     document.getElementById('deviceModalTitle').textContent = '编辑设备';
     document.getElementById('device-id-old').value = deviceId;
     document.getElementById('device-id').value = deviceId;
@@ -1435,6 +1545,10 @@ async function saveDevice() {
     const deviceId = document.getElementById('device-id').value.trim();
     const deviceIdOld = document.getElementById('device-id-old').value;
     const isEdit = !!deviceIdOld;
+
+    if (!isEdit && IS_SIMULATOR_EDITION) {
+        return showToast(SIMULATOR_NO_REAL_MSG, 'warning');
+    }
     
     if (!deviceId) {
         showAlert('请输入设备ID', 'warning');
@@ -1560,6 +1674,16 @@ async function saveDevice() {
     }
     
     try {
+        // 模拟版编辑既有设备时剔除被锁定的硬件连接字段，防止后端返回 403 SIMULATOR_NO_REAL_DEVICE
+        if (isEdit && IS_SIMULATOR_EDITION) {
+            ['protocol', 'host', 'port', 'endpoint', 'base_url', 'broker',
+             'serial_port', 'baudrate', 'slave_id', 'plc_type', 'adapter',
+             'poll_interval', 'security_mode', 'auth_type', 'auth_token',
+             'auth_username', 'auth_password', 'username', 'password'].forEach(k => {
+                delete deviceConfig[k];
+            });
+        }
+
         const url = isEdit ? `/api/devices/${deviceIdOld}` : '/api/devices';
         const method = isEdit ? 'PUT' : 'POST';
         
@@ -1572,20 +1696,19 @@ async function saveDevice() {
             body: JSON.stringify(deviceConfig)
         });
         
+        const result = await response.json().catch(() => null);
         if (!response.ok) {
-            const errorText = await response.text().catch(() => '未知错误');
-            showAlert(`保存失败 (${response.status}): ${errorText}`, 'danger');
+            const msg = (result && (result.message || result.error)) || ('HTTP ' + response.status);
+            showAlert(`保存失败: ${msg}`, 'danger');
             return;
         }
         
-        const result = await response.json();
-        
-        if (result.success) {
+        if (result && result.success) {
             showAlert(result.message, 'success');
             bootstrap.Modal.getInstance(document.getElementById('deviceModal')).hide();
             loadDevices();
         } else {
-            showAlert(result.message || '保存失败', 'danger');
+            showAlert((result && (result.message || result.error)) || '保存失败', 'danger');
         }
     } catch (error) {
         console.error('保存设备失败:', error);
@@ -1719,6 +1842,9 @@ async function testDevice(deviceId) {
 // ==================== 模板 ====================
 
 async function showTemplatesModal() {
+    if (IS_SIMULATOR_EDITION) {
+        return showToast(SIMULATOR_NO_REAL_MSG, 'warning');
+    }
     try {
         const response = await fetch('/api/devices/templates', {
             headers: getAuthHeaders()
