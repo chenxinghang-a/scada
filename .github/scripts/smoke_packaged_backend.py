@@ -433,7 +433,8 @@ def _fail(reason: str, log_text: str, log_tail: int) -> int:
 
 def smoke(exe: Path, ports: list[int], health_path: str,
           timeout: float, checks_timeout: float, log_tail: int,
-          expect_version: str | None = None) -> int:
+          expect_version: str | None = None,
+          edition: str | None = None) -> int:
     """起 exe、等端口、判健康、判版本、杀掉。返回进程退出码。"""
     if not exe.is_file():
         # fail-closed：产物不存在是**闸门失败**，不是"跳过"
@@ -447,7 +448,7 @@ def smoke(exe: Path, ports: list[int], health_path: str,
     print(f"cwd      : {exe_dir}")
     print(f"ports    : {ports}")
     print(f"timeout  : 启动 {timeout:.0f}s / 健康 {checks_timeout:.0f}s")
-    print(f"expect   : version={expect_version!r}")
+    print(f"expect   : version={expect_version!r}, edition={edition!r}")
 
     log_path = Path(tempfile.mkdtemp(prefix="smoke-backend-")) / "backend.log"
     print(f"log      : {log_path}")
@@ -455,10 +456,17 @@ def smoke(exe: Path, ports: list[int], health_path: str,
     # 产物清单快照：运行结束后据此删掉本次新建的文件，保证「冒烟不改动产物」。
     before = _snapshot_tree(exe_dir)
 
+    cmd = [str(exe)]
+    child_env = os.environ.copy()
+    if edition:
+        cmd.extend(["--edition", edition])
+        child_env["SCADA_EDITION"] = edition
+
     with open(log_path, "wb") as log_file:
         proc = subprocess.Popen(
-            [str(exe)],
+            cmd,
             cwd=str(exe_dir),
+            env=child_env,
             stdout=log_file,
             stderr=subprocess.STDOUT,
         )
@@ -551,6 +559,13 @@ def smoke(exe: Path, ports: list[int], health_path: str,
                         _print_health(assess)
                         return _fail(f"健康判定失败: {assess['reason']}",
                                      _read_log(), log_tail)
+                    if edition:
+                        reported_ed = (payload.get("data") or {}).get("edition")
+                        if reported_ed != edition:
+                            _print_health(assess)
+                            return _fail(
+                                f"版本形态判定失败: 产物自报 edition={reported_ed!r} != {edition!r}",
+                                _read_log(), log_tail)
                     if assess["resolved"]:
                         _print_health(assess)
                         print(f"version       : {last_version}")
@@ -615,6 +630,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="从文件读期望版本（自动去掉首尾空白），例如 VERSION。"
                              "**优先用它**：这样 CI 里的命令就是纯参数、不含任何"
                              "shell 语法，PowerShell / bash 下都能跑。")
+    parser.add_argument("--edition", choices=["simulator", "real"], default=None,
+                        help="指定启动与断言的运行版本（simulator | real），不传则跑默认模式。")
     args = parser.parse_args(argv)
 
     try:
@@ -650,7 +667,8 @@ def main(argv: list[str] | None = None) -> int:
 
     return smoke(Path(args.exe).resolve(), ports, args.health_path,
                  args.timeout, args.checks_timeout, args.log_tail,
-                 expect_version=expect_version)
+                 expect_version=expect_version,
+                 edition=args.edition)
 
 
 if __name__ == "__main__":

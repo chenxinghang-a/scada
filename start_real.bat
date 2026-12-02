@@ -1,23 +1,19 @@
 @echo off
 cd /d "%~dp0"
-title SCADA ÕæÊµÉè±¸Ä£Ê½
+title SCADA çœŸå®ç‰ˆ (Real Edition)
 
 set "PY="
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 if not defined PY set "PY=python"
 
 echo ============================================================
-echo    ¹¤ÒµÊı¾İ²É¼¯Óë¼à¿ØÏµÍ³ ¡ª¡ª ÕæÊµÉè±¸Ä£Ê½
+echo    å·¥ä¸šæ•°æ®é‡‡é›†ä¸ç›‘æ§ç³»ç»Ÿ â€”â€” çœŸå®ç‰ˆ (Real Edition)
 echo ============================================================
 echo.
-echo   µØÖ·: http://localhost:5001
-echo   ÕËºÅ: admin / admin123
-echo   ÅäÖÃ: ÅäÖÃ\devices_real.yaml
-echo   Í£Ö¹: ÔÚ±¾´°¿Ú°´ Ctrl+C
+echo   åœ°å€: http://localhost:5001
+echo   å®‰å…¨: é¦–æ¬¡ç™»å½•å¿…é¡»ä¿®æ”¹åˆå§‹å¯†ç 
+echo   é…ç½®: é…ç½®\devices_real.yaml
+echo   åœæ­¢: åœ¨æœ¬çª—å£æŒ‰ Ctrl+C
 echo.
-echo   ×¢Òâ: ÅäÖÃ\devices_real.yaml Ä¿Ç°ÊÇ¿Õ¿Ç£¨13 ×Ö½Ú£©£¬
-echo         ½ÓÕæÉè±¸Ç°ĞèÏÈ°´Êµ¼Ê´ÓÕ¾ÌîĞ´ host / port / slave_id
-echo         ºÍ¼Ä´æÆ÷±í£¬·ñÔòÆğÀ´ºóÒ»¸öÉè±¸¶¼Ã»ÓĞ¡£
-echo.
-"%PY%" run.py --real
+"%PY%" run.py --edition real
 pause

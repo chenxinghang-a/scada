@@ -3,13 +3,11 @@ name: SCADA CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
-# 最小权限：本工作流只读代码、跑测试、构建产物；
-# 不发 Release、不写 issue/PR、不改仓库设置。
-# 显式声明而不是依赖仓库默认值 —— 默认值哪天被改成读写，这里不会跟着变，
-# 同时消除 CodeQL `actions/missing-workflow-permissions` 的 3 条告警。
+# 最小权限：默认只读；build-backend 在 tag 路径发布后端双版本 Release 时单独授予 contents: write。
 permissions:
   contents: read
 
@@ -205,6 +203,8 @@ jobs:
     #   - scada-backend.spec 用 os.path.abspath(SPECPATH) 定位仓库根，可移植，
     #     入口 run.py、onedir 输出 dist/scada-backend/，与前端需求完全对齐。
     runs-on: windows-latest
+    permissions:
+      contents: write
     env:
       # 与 test job 同理：datas 目标全是中文目录名（采集层/报警层/...），
       # runner 默认 ANSI 代码页下打包会因编码问题失败，必须开 UTF-8 模式。
@@ -250,6 +250,27 @@ jobs:
         # PowerShell / bash 下行为一致，这类坑不会再犯。
         run: python .github/scripts/smoke_packaged_backend.py --exe dist/scada-backend/scada-backend.exe --expect-version-file VERSION
 
+      - name: Smoke packaged backend (Simulator Edition)
+        run: python .github/scripts/smoke_packaged_backend.py --exe dist/scada-backend/scada-backend.exe --edition simulator --expect-version-file VERSION
+
+      - name: Smoke packaged backend (Real Edition)
+        run: python .github/scripts/smoke_packaged_backend.py --exe dist/scada-backend/scada-backend.exe --edition real --expect-version-file VERSION
+
+      - name: Ensure NSIS (makensis) is installed
+        run: |
+          if (Get-Command makensis -ErrorAction SilentlyContinue) {
+            Write-Host "Found makensis on PATH"
+          } elseif (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+            Write-Host "Found NSIS at C:\Program Files (x86)\NSIS\makensis.exe"
+          } elseif (Test-Path "C:\Program Files\NSIS\makensis.exe") {
+            Write-Host "Found NSIS at C:\Program Files\NSIS\makensis.exe"
+          } else {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Build dual standalone editions & NSIS installers
+        run: python build.py --edition both --skip-pip --installer
+
       - name: Clean-checkout verification
         # 本 job 本身就是 clean checkout 验证：runner 上只有 git 跟踪的文件，
         # 构建成功即证明不依赖开发机上未跟踪的隐藏文件。
@@ -266,3 +287,25 @@ jobs:
           name: backend-dist
           path: dist/scada-backend/
           retention-days: 14
+
+      - name: Upload dual edition artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-dual-editions
+          path: dist/release-backend/
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          generate_release_notes: true
+          files: |
+            dist/release-backend/SCADA-Sim-Setup-*.exe
+            dist/release-backend/SCADA-Real-Setup-*.exe
+            dist/release-backend/SCADA-Sim-*.exe
+            dist/release-backend/SCADA-Real-*.exe
+            dist/release-backend/scada-backend-sim-*.zip
+            dist/release-backend/scada-backend-real-*.zip

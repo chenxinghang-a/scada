@@ -1,21 +1,20 @@
 @echo off
 cd /d "%~dp0"
-title SCADA Ä£ÄâÄ£Ê½
+title SCADA æ¨¡æ‹Ÿç‰ˆ (Simulator Edition)
 
 set "PY="
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 if not defined PY set "PY=python"
 
 echo ============================================================
-echo    ¹¤ÒµÊı¾İ²É¼¯Óë¼à¿ØÏµÍ³ ¡ª¡ª Ä£ÄâÄ£Ê½
+echo    å·¥ä¸šæ•°æ®é‡‡é›†ä¸ç›‘æ§ç³»ç»Ÿ â€”â€” æ¨¡æ‹Ÿç‰ˆ (Simulator Edition)
 echo ============================================================
 echo.
-echo   µØÖ·: http://localhost:5000
-echo   ÕËºÅ: admin / admin123
-echo   ÅäÖÃ: ÅäÖÃ\devices_simulated.yaml
-echo   Í£Ö¹: ÔÚ±¾´°¿Ú°´ Ctrl+C
+echo   åœ°å€: http://localhost:5000
+echo   è´¦å·: admin / admin123
+echo   é™åˆ¶: æ¨¡æ‹Ÿç‰ˆä¸å…è®¸æ·»åŠ æˆ–è¿æ¥çœŸå®è®¾å¤‡
+echo   é…ç½®: é…ç½®\devices_simulated.yaml
+echo   åœæ­¢: åœ¨æœ¬çª—å£æŒ‰ Ctrl+C
 echo.
-echo   ÌáÊ¾: ÈÕ³£Ê¹ÓÃÇëÖ±½ÓË«»÷ Æô¶¯.bat£¨²Ëµ¥Ê½Èë¿Ú£©
-echo.
-"%PY%" run.py
+"%PY%" run.py --edition simulator
 pause

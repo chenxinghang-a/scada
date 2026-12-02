@@ -1,6 +1,6 @@
 {
   "report_schema_version": "1.0",
-  "generated_at": "2026-12-01T14:33:12+00:00",
+  "generated_at": "2026-12-02T07:55:14+00:00",
   "generated_by": "tests/test_frontend_contract.py",
   "report_location": "api-contract-report.json",
   "report_location_rationale": "仓库根目录 industrial_scada/api-contract-report.json（活产物，每次运行重算；归档证据包时由 tools/collect_evidence.py 按 VERSION 复制到 evidence/<version>/）",
@@ -35,7 +35,7 @@
   },
   "summary": {
     "frontend_endpoints": 134,
-    "backend_routes": 208,
+    "backend_routes": 209,
     "matched": 134,
     "missing_backend": 0,
     "prefixed_mismatch": 0,
@@ -613,7 +613,7 @@
       "source_path": "/api/csrf-token",
       "backend_path": "/api/csrf-token",
       "status": "match",
-      "detail": "精确匹配 routes.py:472",
+      "detail": "精确匹配 routes.py:492",
       "source_file": "request.ts",
       "source_line": 55
     },

@@ -22,11 +22,16 @@ if errorlevel 1 (
     pip install pyinstaller -q
 )
 
-:: Build
-echo [2/3] Building EXE...
-python build.py
+:: Build Dual Standalone Backend Editions (Simulator + Real) & NSIS Installers
+echo [2/3] Building Dual EXE & Setup (SCADA-Sim / SCADA-Real)...
+python build.py --edition both --skip-pip %*
+if errorlevel 1 (
+    echo [ERROR] Build failed!
+    pause
+    exit /b 1
+)
 
 echo.
-echo [3/3] Done!
+echo [3/3] Done! Outputs in dist\release-backend\
 echo.
 pause
