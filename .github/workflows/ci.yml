@@ -73,6 +73,7 @@ jobs:
           repository: chenxinghang-a/scada-app
           ref: main
           path: scada-app
+          sparse-checkout: src/api
           fetch-depth: 1
 
       - uses: actions/setup-python@v7
@@ -171,7 +172,7 @@ jobs:
         # 有意保持非阻断：历史代码存在大量可自动修的风格问题，
         # 一次性开成阻断会淹没真正有价值的信号。先当趋势看。
         continue-on-error: true
-        run: ruff check . --select E,W,F --ignore E501,W503
+        run: ruff check . --select E,W,F --ignore E501
 
       - name: Ruff（**阻断**：正确性与安全子集）
         # round 321：从"全部非阻断"里挑出一组**当前零违规**的子集，开成阻断。

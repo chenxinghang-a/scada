@@ -35,6 +35,10 @@ from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+import paths  # noqa: E402
+
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -177,7 +181,7 @@ def _verify_simulator(
     rt_dir = shared_dir / "scada_sim_runtime"
     if not rt_dir.is_dir():
         raise AssertionError(f"缺少模拟版隔离目录: {rt_dir}")
-    sim_db = rt_dir / "data" / "scada_simulated.db"
+    sim_db = rt_dir / "data" / Path(paths.get_db_path("simulated")).name
     if not sim_db.is_file():
         raise AssertionError(f"缺少模拟版数据库: {sim_db}")
     rt_json = rt_dir / "data" / "runtime.json"
@@ -242,7 +246,7 @@ def _verify_real(
     rt_dir = shared_dir / "scada_real_runtime"
     if not rt_dir.is_dir():
         raise AssertionError(f"缺少真实版隔离目录: {rt_dir}")
-    real_db = rt_dir / "data" / "scada_real.db"
+    real_db = rt_dir / "data" / Path(paths.get_db_path("real")).name
     if not real_db.is_file():
         raise AssertionError(f"缺少真实版数据库: {real_db}")
     rt_json = rt_dir / "data" / "runtime.json"
